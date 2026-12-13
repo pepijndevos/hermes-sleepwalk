@@ -1,0 +1,71 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["jeepney"]
+# ///
+"""Exec a command holding a logind idle block inhibitor inherited by all descendants."""
+
+import os
+import sys
+
+from jeepney import DBusAddress, new_method_call
+from jeepney.io.blocking import open_dbus_connection
+
+LOGIN1 = DBusAddress(
+    "/org/freedesktop/login1",
+    "org.freedesktop.login1",
+    "org.freedesktop.login1.Manager",
+)
+
+
+def parse_args(argv: list[str]) -> tuple[str, str, list[str]]:
+    who = "hermes"
+    why = "agent work"
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg == "--who" and i + 1 < len(argv):
+            who = argv[i + 1]
+            i += 2
+        elif arg == "--why" and i + 1 < len(argv):
+            why = argv[i + 1]
+            i += 2
+        elif arg.startswith("-"):
+            print(f"inhibit-exec: unknown option: {arg}", file=sys.stderr)
+            sys.exit(2)
+        else:
+            break
+    cmd = argv[i:]
+    if not cmd:
+        print("usage: inhibit-exec [--who NAME] [--why REASON] [--] COMMAND [ARGS...]", file=sys.stderr)
+        sys.exit(2)
+    return who, why, cmd
+
+
+def acquire_idle_inhibitor(who: str, why: str) -> int:
+    with open_dbus_connection(bus="SYSTEM", enable_fds=True) as conn:
+        msg = new_method_call(LOGIN1, "Inhibit", "ssss", ("idle", who, why, "block"))
+        reply = conn.send_and_get_reply(msg)
+        fd = reply.body[0].to_raw_fd()
+    os.set_inheritable(fd, True)
+    return fd
+
+
+def main() -> None:
+    who, why, cmd = parse_args(sys.argv[1:])
+    acquire_idle_inhibitor(who, why)
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError:
+        print(f"inhibit-exec: {cmd[0]}: command not found", file=sys.stderr)
+        sys.exit(127)
+    except PermissionError:
+        print(f"inhibit-exec: {cmd[0]}: permission denied", file=sys.stderr)
+        sys.exit(126)
+
+
+if __name__ == "__main__":
+    main()

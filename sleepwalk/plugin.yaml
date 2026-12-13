@@ -1,0 +1,45 @@
+name: sleepwalk
+version: 0.1.0
+description: Pi-first terminal backend that wakes the desktop on demand
+kind: backend
+requires_hermes: ">=0.23"
+config_schema:
+  mirror_dir:
+    type: str
+    required: true
+    description: Local mirror directory of the desktop workspace on the Pi
+  desktop_path:
+    type: str
+    required: true
+    description: Real workspace path on the desktop (also the bwrap overlay mount point)
+  ssh_host:
+    type: str
+    required: true
+    description: Desktop SSH host (host or user@host)
+  ssh_user:
+    type: str
+    default: ""
+    description: Desktop SSH username (optional if embedded in ssh_host or ssh config)
+  ssh_port:
+    type: int
+    default: 22
+    description: Desktop SSH port
+  ssh_key:
+    type: str
+    default: ""
+    description: Path to SSH private key (optional)
+  wol_command:
+    type: str
+    default: ""
+    description: Shell command to wake the desktop (e.g. wakeonlan AA:BB:CC:DD:EE:FF)
+  ssh_wait_timeout:
+    type: int
+    default: 90
+    description: Seconds to wait for SSH after running wol_command
+  inhibit_exec:
+    type: str
+    default: "inhibit-exec"
+    description: Command or path on the desktop that holds the logind idle inhibitor
+  allowlist:
+    type: list
+    description: Commands allowed on PATH during the Pi phase
