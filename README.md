@@ -23,23 +23,24 @@ write, missing command, or background job.
      the command there. Interrupted commands (`hermes_interrupted`) do not switch.
    - **Writes outside `desktop_path`:** `/` is remounted read-only after mounting `/tmp` and
      `desktop_path`, so writes outside `desktop_path` fail loudly (`Read-only file system`) and do
-     not wake the desktop.
+     not wake the desktop (`/dev` and `/dev/shm` remain writable, and writes there are lost).
    - **`/tmp` lifetime:** `/tmp` is backed by a per-session directory under the Pi work root, so
      files written there (including Hermes spill files) survive across Pi commands in the same
      session, but do **not** survive the switch to the desktop.
    - **Background jobs:** Hermes `background=true` commands switch immediately. Inline `&` jobs
      inside a Pi command are killed when the command exits (`--unshare-pid`) and any later writes
      they would have made are lost.
-   - Throwaway upper/work dirs are always deleted (only overlayfs's own work dir is chmodded, never
-     symlinks).
+   - Throwaway upper/work dirs are always deleted (non-symlink directories are chmodded before
+     removal, never symlinks).
 3. **Switch (under a lock, once):** run `wol_command`, wait for the desktop's SSH port, create the
    desktop environment, and swap it in.
 4. **Desktop phase (SSH):** Hermes' `SSHEnvironment` with `sync_files=False`, `persistent=False`,
    `-o ServerAliveInterval=5 -o ServerAliveCountMax=2`, and every SSH command prefixed with
    `inhibit-exec --` so logind holds an `idle` block inhibitor for the entire process tree (`nohup`
-   jobs included) until the last descendant exits. If SSH exits 255 without observing Hermes' CWD
-   marker (connection failed or dropped because the desktop went back to sleep — never when the
-   command itself exited 255), WoL, wait for the port, and retry once.
+   jobs included) until the last descendant exits. Before each command (under a lock), a cheap
+   `true` check runs over SSH; on exit 255 or timeout, stale ControlMaster sockets are unlinked
+   and, if the SSH port is closed, WoL runs and waits for it. The command itself then runs once
+   and is never re-run.
 
 ## Mirror & stale-write notes
 
@@ -60,6 +61,9 @@ write, missing command, or background job.
 
 - Put `inhibit-exec` on `PATH` on the desktop (requires `uv`; depends on `jeepney`), or set
   `inhibit_exec` to its full path.
+- Install `ripgrep` (`rg`) system-wide on the Pi (e.g. `apt install ripgrep`): only binaries in
+  system directories are exposed in the Pi sandbox, so without a system `rg` every first search
+  wakes the desktop.
 - Configure via `plugins.entries.sleepwalk.settings` (see `sleepwalk/plugin.yaml`) or `SLEEPWALK_*`
   env vars (env takes precedence): `mirror_dir`, `desktop_path`, `ssh_host` (`host` or `user@host`;
   resolvable hostname/IP for TCP probes), `ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`,
@@ -75,8 +79,10 @@ write, missing command, or background job.
   - `ProcessRegistry.spawn_via_env` command shape (`nohup ... hermes_bg_`) to detect
     `background=true` — **most fragile** (a format change silently breaks immediate switching).
   - `SSHEnvironment._build_ssh_command` (inject `ServerAlive*` options and `inhibit-exec --`)
-  - `SSHEnvironment.control_socket` (unlink stale ControlMaster and sibling `SendEnv` sockets
-    before exit-255 retry)
+  - `SSHEnvironment._run_ssh` (pre-command `true` health check in `DesktopEnvironment.execute`)
+  - `SSHEnvironment._control_sockets` (unlink stale ControlMaster and sibling `SendEnv` sockets
+    when the health check fails)
+  - `tools.environments.base_output._popen_bash` (spawn `bwrap` with Hermes' async stdin piping)
   - `BaseEnvironment._wait_for_process` (check dirty/cnf flags and clean up overlay dirs; marked
     "not overridden" in Hermes)
   - `BaseEnvironment._run_bash` (documented subclass hook)

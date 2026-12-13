@@ -18,6 +18,7 @@ from typing import Any, NamedTuple
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 from tools.environments.base import BaseEnvironment, EnvironmentConnectionError
+from tools.environments.base_output import _popen_bash
 from tools.environments.ssh import SSHEnvironment
 
 DEFAULT_ALLOWLIST = tuple(
@@ -35,30 +36,9 @@ command_not_found_handle() {
   printf 'bash: %s: command not found\\n' "$1" >&2
   return 127
 }
-command() {
-  local rc=0 v=0 a
-  for a in "$@"; do
-    case "$a" in --) break;; -*[vV]*) v=1;; -*) ;; *) break;; esac
-  done
-  builtin command "$@" || rc=$?
-  [ "$rc" -ne 0 ] && { [ "$v" -eq 1 ] || [ "$rc" -eq 127 ]; } && _sw_cnf
-  return "$rc"
-}
-type() {
-  local rc=0
-  builtin type "$@" || rc=$?
-  [ "$rc" -eq 1 ] && _sw_cnf
-  return "$rc"
-}
-hash() {
-  local rc=0 q=1 a
-  for a in "$@"; do
-    case "$a" in --) break;; -*[drtlp]*) q=0;; -*) ;; *) break;; esac
-  done
-  builtin hash "$@" || rc=$?
-  [ "$q" -eq 1 ] && [ "$rc" -eq 1 ] && _sw_cnf
-  return "$rc"
-}
+command() { builtin command "$@" && return; local rc=$?; [[ ${1-} == -*[vV]* ]] && _sw_cnf; return $rc; }
+type() { builtin type "$@" && return; local rc=$?; _sw_cnf; return $rc; }
+hash() { builtin hash "$@" && return; local rc=$?; _sw_cnf; return $rc; }
 export -f _sw_cnf command_not_found_handle command type hash
 """
 
@@ -66,7 +46,6 @@ export -f _sw_cnf command_not_found_handle command type hash
 class _CmdRun(NamedTuple):
     root: Path
     upper: Path
-    work: Path
     cnf: Path
 
 
@@ -132,28 +111,17 @@ def _wake_and_wait(cfg: dict[str, Any]) -> None:
     )
 
 
-def _rmtree(path: Path, *, work_dir: Path | None = None) -> None:
-    # Overlayfs leaves 0000 subdirs inside its own work dir; chmod only there, never symlinks.
-    if work_dir is not None and work_dir.is_dir() and not work_dir.is_symlink():
-        for root, dirs, _ in os.walk(work_dir):
+def _rmtree(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o700)
+        for root, dirs, _ in os.walk(path):
             for d in dirs:
                 entry = os.path.join(root, d)
                 if not os.path.islink(entry):
                     with contextlib.suppress(OSError):
                         os.chmod(entry, 0o700)
     shutil.rmtree(path, ignore_errors=True)
-
-
-def _feed_stdin(proc: subprocess.Popen, data: str) -> threading.Thread:
-    def write() -> None:
-        with contextlib.suppress(OSError):
-            proc.stdin.buffer.write(data.encode("utf-8", "surrogateescape"))
-        with contextlib.suppress(OSError):
-            proc.stdin.close()
-
-    t = threading.Thread(target=write, daemon=True)
-    t.start()
-    return t
 
 
 class DesktopEnvironment(SSHEnvironment):
@@ -170,22 +138,19 @@ class DesktopEnvironment(SSHEnvironment):
         cmd = super()._build_ssh_command(extra_args=[*keepalive, *(extra_args or ())], send_env=send_env)
         return [*cmd, shlex.quote(self._cfg["inhibit_exec"]), "--"]
 
-    def _unlink_control_sockets(self) -> None:
-        sock = Path(self.control_socket)
-        siblings = sock.parent.glob(f"{sock.stem[:8]}*.sock") if sock.parent.is_dir() else ()
-        for target in {sock, *siblings}:
-            with contextlib.suppress(OSError):
-                target.unlink()
-
     def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
-        res = super().execute(command, cwd=cwd, **kwargs)
-        if res.get("returncode") == 255 and not res.get("cwd_observed"):
-            with self._wake_lock:
-                self._unlink_control_sockets()
+        with self._wake_lock:
+            try:
+                dead = self._run_ssh("true", timeout=15).returncode == 255
+            except subprocess.TimeoutExpired:
+                dead = True
+            if dead:
+                for sock in self._control_sockets():
+                    with contextlib.suppress(OSError):
+                        sock.unlink()
                 if not _port_open(self._cfg["ssh_host"], self._cfg["ssh_port"]):
                     _wake_and_wait(self._cfg)
-            res = super().execute(command, cwd=cwd, **kwargs)
-        return res
+        return super().execute(command, cwd=cwd, **kwargs)
 
 
 class PiEnvironment(BaseEnvironment):
@@ -197,7 +162,7 @@ class PiEnvironment(BaseEnvironment):
         self._desktop: DesktopEnvironment | None = None
         self._lock = threading.Lock()
         desktop = cfg["desktop_path"]
-        super().__init__(cwd=cwd or desktop, timeout=timeout, persist_env=False)
+        super().__init__(cwd=_resolve_cwd(cwd, desktop), timeout=timeout, persist_env=False)
 
         self._work_root = Path(tempfile.mkdtemp(prefix="sleepwalk-"))
         bin_dir, tmp_dir, env_sh = self._work_root / "bin", self._work_root / "tmp", self._work_root / "env.sh"
@@ -214,10 +179,6 @@ class PiEnvironment(BaseEnvironment):
             if target and _is_sys_path(os.path.realpath(target)):
                 (bin_dir / name).symlink_to(target)
 
-        self._bash = (
-            "/.sleepwalk/bin/bash" if (bin_dir / "bash").is_symlink()
-            else (shutil.which("bash", path=search) or "/bin/bash")
-        )
         prefix = [
             shutil.which("bwrap") or "bwrap",
             "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session", "--clearenv",
@@ -245,26 +206,20 @@ class PiEnvironment(BaseEnvironment):
             *self._bwrap_prefix, "--bind", str(flag_dir), "/.sleepwalk/flag",
             "--overlay-src", self._cfg["mirror_dir"], "--overlay", str(upper), str(work), self._cfg["desktop_path"],
             "--remount-ro", "/", "--chdir", self._cfg["desktop_path"],
-            "--", self._bash, "--noprofile", "--norc", "-c", cmd_string,
+            "--", "/bin/bash", "--noprofile", "--norc", "-c", cmd_string,
         ]
         try:
-            proc = subprocess.Popen(
-                argv, text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
-            )
+            proc = _popen_bash(argv, stdin_data)
         except BaseException:
-            _rmtree(cmd_dir, work_dir=work)
+            _rmtree(cmd_dir)
             raise
-        proc._sw_cmd = _CmdRun(root=cmd_dir, upper=upper, work=work, cnf=flag_dir / "cnf")
-        proc._sw_stdin = _feed_stdin(proc, stdin_data) if stdin_data is not None else None
+        proc._sw_cmd = _CmdRun(root=cmd_dir, upper=upper, cnf=flag_dir / "cnf")
         return proc
 
     def _wait_for_process(self, proc, *args, **kwargs) -> dict:
         cmd: _CmdRun | None = getattr(proc, "_sw_cmd", None)
         try:
             res = super()._wait_for_process(proc, *args, **kwargs)
-            if stdin_t := getattr(proc, "_sw_stdin", None):
-                stdin_t.join(timeout=5)
             if cmd is not None:
                 res["_sw_dirty"] = cmd.cnf.is_file() or any(cmd.upper.iterdir())
             return res
@@ -272,11 +227,8 @@ class PiEnvironment(BaseEnvironment):
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 if proc.poll() is None:
                     proc.wait(timeout=2)
-            if proc.stdout is not None:
-                with contextlib.suppress(OSError):
-                    proc.stdout.close()
             if cmd is not None:
-                _rmtree(cmd.root, work_dir=cmd.work)
+                _rmtree(cmd.root)
 
     def _switch(self, cwd: str) -> DesktopEnvironment:
         with self._lock:
@@ -311,8 +263,6 @@ class PiEnvironment(BaseEnvironment):
     def cleanup(self) -> None:
         if self._desktop is not None:
             self._desktop.cleanup()
-        for cmd_dir in self._work_root.glob("cmd-*"):
-            _rmtree(cmd_dir, work_dir=cmd_dir / "w")
         _rmtree(self._work_root)
 
 
@@ -342,10 +292,9 @@ class SleepwalkProvider(TerminalEnvironmentProvider):
 
     def create_environment(self, *, cwd: str, timeout: int, task_id: str = "default", **kwargs: Any):
         cfg = _load_cfg(self._ctx)
-        start_cwd = _resolve_cwd(cwd, cfg["desktop_path"])
         if _port_open(cfg["ssh_host"], cfg["ssh_port"]):
-            return DesktopEnvironment(cfg, start_cwd, timeout)
-        return PiEnvironment(cfg, start_cwd, timeout)
+            return DesktopEnvironment(cfg, cwd or cfg["desktop_path"], timeout)
+        return PiEnvironment(cfg, cwd, timeout)
 
 
 def register(ctx: Any) -> None:
