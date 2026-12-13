@@ -10,27 +10,44 @@ write, missing command, or background job.
    port. If it answers → **Desktop phase** directly; otherwise → **Pi phase**.
 2. **Pi phase (read-only cache):** `uses_host_filesystem = False`, so Hermes' file tools go through
    `execute()` too. Each command runs in `bwrap` (`--unshare-net --unshare-pid --die-with-parent
-   --clearenv`) with the mirror overlaid at `desktop_path` using a fresh throwaway upper dir,
-   Hermes' temp dir writable, and `PATH` restricted to symlinks for the allowlist.
+   --new-session --clearenv`) with the mirror overlaid at `desktop_path` using a fresh throwaway
+   upper dir, a per-session temp dir bound at `/tmp`, `--remount-ro /` after the mounts, and `PATH`
+   restricted to symlinks for the allowlist.
    - Read-only rationale: once you modify files you'll want to run them, so the Pi never keeps
      edits or replays a changeset.
-   - If the command exits 127, triggers `command_not_found_handle` (catching masked misses like
-     `foo || true`), or leaves the throwaway upper dir non-empty, its output and upper dir are
-     discarded and the session switches one-way to the desktop and re-runs the command there.
-   - Hermes `background=true` commands switch immediately. Inline `&` jobs inside a Pi command end
-     when the command exits (`--unshare-pid`).
-   - Throwaway upper/work dirs are always deleted.
+   - **Switch triggers:** if the command exits 127, exits 126 (e.g. missing exec bit or wrong-arch
+     binary, excluding the wrapper's own failed `cd`), trips `command_not_found_handle` or a
+     missing-command `command -v`/`type`/`hash` lookup (catching masked misses like `foo || true`
+     and `execute_code`'s `command -v python3`), or leaves the throwaway upper dir non-empty, its
+     output and upper dir are discarded and the session switches one-way to the desktop and re-runs
+     the command there. Interrupted commands (`hermes_interrupted`) do not switch.
+   - **Writes outside `desktop_path`:** `/` is remounted read-only after mounting `/tmp` and
+     `desktop_path`, so writes outside `desktop_path` fail loudly (`Read-only file system`) and do
+     not wake the desktop.
+   - **`/tmp` lifetime:** `/tmp` is backed by a per-session directory under the Pi work root, so
+     files written there (including Hermes spill files) survive across Pi commands in the same
+     session, but do **not** survive the switch to the desktop.
+   - **Background jobs:** Hermes `background=true` commands switch immediately. Inline `&` jobs
+     inside a Pi command are killed when the command exits (`--unshare-pid`) and any later writes
+     they would have made are lost.
+   - Throwaway upper/work dirs are always deleted (only overlayfs's own work dir is chmodded, never
+     symlinks).
 3. **Switch (under a lock, once):** run `wol_command`, wait for the desktop's SSH port, create the
    desktop environment, and swap it in.
-4. **Desktop phase (SSH):** Hermes' `SSHEnvironment` with `sync_files=False` and `persistent=False`,
-   every command prefixed with `inhibit-exec --` so logind holds an `idle` block inhibitor for the
-   entire process tree (`nohup` jobs included) until the last descendant exits. If SSH exits 255
-   (desktop went back to sleep), WoL, wait for the port, and retry once.
+4. **Desktop phase (SSH):** Hermes' `SSHEnvironment` with `sync_files=False`, `persistent=False`,
+   `-o ServerAliveInterval=5 -o ServerAliveCountMax=2`, and every SSH command prefixed with
+   `inhibit-exec --` so logind holds an `idle` block inhibitor for the entire process tree (`nohup`
+   jobs included) until the last descendant exits. If SSH exits 255 without observing Hermes' CWD
+   marker (connection failed or dropped because the desktop went back to sleep — never when the
+   command itself exited 255), WoL, wait for the port, and retry once.
 
 ## Mirror & stale-write notes
 
-- **Keeping the mirror fresh is the owner's job** (e.g. a periodic `rclone` pull on the Pi running
-  more often than the desktop's idle timeout). This plugin only reads the mirror.
+- **Keeping the mirror fresh is the owner's job** (e.g. a periodic sync on the Pi running more
+  often than the desktop's idle timeout). This plugin only reads the mirror.
+- **Preserve file modes when syncing:** the mirror sync should preserve permissions (e.g.
+  `rsync -a`, or `rclone` with `--metadata`/`-M` on SFTP); otherwise scripts lose their execute
+  bit and trigger unnecessary exit-126 switches.
 - **Hermes write guards (`file_tools_read_tracking.py` / `file_tools_write_guards.py`):** on host
   files, `write_file` refuses to overwrite a file whose mtime/SHA-256 changed since `read_file`
   (`_stale_overwrite_blocker`). However, those guards `stat()` the controller host (the Pi) and
@@ -48,15 +65,20 @@ write, missing command, or background job.
   resolvable hostname/IP for TCP probes), `ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`,
   `ssh_wait_timeout` (90), `inhibit_exec` (`inhibit-exec`), `allowlist`.
 - Default allowlist:
-  `bash sh cat ls rg find sort awk grep tr xargs mktemp mv wc head tail sed cut base64 sha256sum stat chmod mkdir rm readlink dirname`.
+  `bash sh cat ls rg find sort awk grep tr xargs mktemp mv wc head tail sed cut base64 sha256sum stat chmod mkdir rm readlink dirname uname`.
 
 ## Hermes internals used
 
 - Public plugin API: `agent.terminal_env_provider.TerminalEnvironmentProvider`,
   `tools.environments.base.BaseEnvironment`.
 - Non-public / protected Hermes internals:
+  - `ProcessRegistry.spawn_via_env` command shape (`nohup ... hermes_bg_`) to detect
+    `background=true` — **most fragile** (a format change silently breaks immediate switching).
+  - `SSHEnvironment._build_ssh_command` (inject `ServerAlive*` options and `inhibit-exec --`)
+  - `SSHEnvironment.control_socket` (unlink stale ControlMaster and sibling `SendEnv` sockets
+    before exit-255 retry)
+  - `BaseEnvironment._wait_for_process` (check dirty/cnf flags and clean up overlay dirs; marked
+    "not overridden" in Hermes)
+  - `BaseEnvironment._run_bash` (documented subclass hook)
   - `tools.environments.ssh.SSHEnvironment` (subclassed for desktop execution)
   - `tools.environments.base.EnvironmentConnectionError` (raised on WoL/SSH wake failure)
-  - `BaseEnvironment._run_bash`, `BaseEnvironment._wait_for_process` (subclass hooks)
-  - `SSHEnvironment._build_ssh_command`, `SSHEnvironment._run_bash` (inject `inhibit-exec --`)
-  - `ProcessRegistry.spawn_via_env` command shape (`nohup ... hermes_bg_`) to detect `background=true`
