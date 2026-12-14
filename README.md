@@ -18,8 +18,9 @@ is stale, or a job goes to the background.
    - **Stale check:** `GET /rest/db/status?folder=…`; if `needTotalItems > 0` the mirror is behind
      the desktop → switch (no local run). Syncthing unreachable or erroring counts as stale.
    - **Run:** `unshare --mount --propagation unchanged --pid --fork --kill-child` (as root; the
-     container's AppArmor profile refuses `private`, which remounts `/`, so the plugin instead
-     refuses to start if the mounts holding `overlay_mount`'s parent or `mirror_dir` are shared;
+     container's AppArmor profile refuses `private`, which changes the propagation of `/`, so the
+     plugin instead refuses to start if the mounts holding `overlay_mount`'s parent or
+     `mirror_dir` are shared;
      unprivileged runs use `--map-root-user --propagation private`) mounts a plain
      overlayfs (lower = `mirror_dir`, fresh upper/work dirs under the Pi work root,
      `redirect_dir=off,metacopy=off`) at `overlay_mount`, which `desktop_path` points to, then
@@ -100,16 +101,28 @@ is stale, or a job goes to the background.
 ## Setup & config
 
 - **Container privileges (Pi):** root with `CAP_SYS_ADMIN` and an AppArmor profile that allows
-  `mount` (overlay and bind) with targets under `/mnt/**` — hence `overlay_mount` (e.g.
-  `/mnt/sleepwalk/code`). Each command also bind-mounts `mirror_dir` onto itself (read-only), so it
-  must be under `/mnt` as well. Non-root also works where unprivileged user namespaces are allowed
-  (then `--map-root-user` and the `userxattr` overlay option are used; that's how the tests run).
+  only the three mounts the plugin makes: an overlay (`fstype=overlay`, source `overlay`) onto
+  `overlay_mount` under `/mnt` (e.g. `/mnt/sleepwalk/code`), a bind of `mirror_dir` onto itself,
+  and that bind's read-only remount. No other filesystem types, no other bind sources or targets,
+  no unmounting (the mounts go away with the command's namespace) and no propagation changes. The
+  Home Assistant app's `sleepwalk` branch
+  ([hermes-ha-addon](https://github.com/pepijndevos/hermes-ha-addon/tree/sleepwalk),
+  `hermes_agent/apparmor.txt`) ships such a profile, docker-default plus
+  `mount fstype=overlay overlay -> /mnt/sleepwalk/**` and bind/ro-remount rules for
+  `/media/datadisk/**`. Adjust those paths there if yours differ. `mirror_dir` and `work_dir` may
+  live under `/media`, e.g. a data disk added through Home Assistant's own *Local disk* storage
+  (`/media/datadisk/code`, `/media/datadisk/.sleepwalk`). The mounts holding `overlay_mount`'s
+  parent and `mirror_dir` must not be shared, or the overlays would leak out of the namespace; the
+  plugin checks this at start. The container's root filesystem is private, and the Supervisor
+  maps `/media` as `rslave`, which is fine. Non-root also works where unprivileged user namespaces
+  are allowed (then `--map-root-user` and the `userxattr` overlay option are used; that's how the
+  tests run).
 - **Pi binaries:** util-linux `unshare` (busybox lacks `--kill-child`) and `mount`; `ripgrep`
   system-wide (only binaries in system directories are exposed, so without `rg` every first search
   wakes the desktop).
 - **`work_dir`** (Pi work root for upper/work dirs and per-session temp files) must not be on
   overlayfs — a container's root filesystem usually is. Use e.g. a directory on the data disk
-  outside the Syncthing folder (`/mnt/DATA/.sleepwalk`).
+  outside the Syncthing folder (`/media/datadisk/.sleepwalk`).
 - **`pi_home`** (default `dirname(desktop_path)`, e.g. `/home/pepijn`, so `~/code/...` paths stay
   right) is `HOME` for Pi commands and is created if missing; it must not be inside the synced
   tree (checked at start). Pi credentials live there and never in the mirror: `git config
