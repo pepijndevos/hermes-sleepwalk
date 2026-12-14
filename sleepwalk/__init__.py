@@ -1,18 +1,23 @@
-"""Hermes terminal backend: read-only bwrap mirror on the Pi, WoL + inhibited SSH on desktop."""
+"""Hermes terminal backend: read-write overlay on the Pi's Syncthing mirror, WoL + inhibited SSH on desktop."""
 
 from __future__ import annotations
 
 import contextlib
 import getpass
+import json
+import logging
 import os
 import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -20,6 +25,8 @@ from agent.terminal_env_provider import TerminalEnvironmentProvider
 from tools.environments.base import BaseEnvironment, EnvironmentConnectionError
 from tools.environments.base_output import _popen_bash
 from tools.environments.ssh import SSHEnvironment
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ALLOWLIST = tuple(
     "bash sh cat ls rg find sort awk grep tr xargs mktemp mv wc head tail "
@@ -41,6 +48,9 @@ type() { builtin type "$@" && return; local rc=$?; _sw_cnf; return $rc; }
 hash() { builtin hash "$@" && return; local rc=$?; _sw_cnf; return $rc; }
 export -f _sw_cnf command_not_found_handle command type hash
 """
+# Runs as pid 1 of a fresh pid + private mount namespace: mount the overlay at desktop_path, bind this
+# command's flag dir at the session's fixed _SW_CNF location, then exec the wrapped command.
+_NS_SCRIPT = 'M=$1; shift; "$M" -t overlay overlay -o "$1" "$2" && "$M" -o bind "$3" "$4" && exec /bin/bash --noprofile --norc -c "$5"'
 
 
 class _CmdRun(NamedTuple):
@@ -74,15 +84,21 @@ def _load_cfg(ctx: Any = None) -> dict[str, Any]:
     host, user = str(get("ssh_host")).strip(), str(get("ssh_user")).strip()
     if "@" in host and not user:
         user, host = host.split("@", 1)
-    desktop, mirror, key = (str(get(k)).strip() for k in ("desktop_path", "mirror_dir", "ssh_key"))
+    desktop, mirror, key, work = (str(get(k)).strip() for k in ("desktop_path", "mirror_dir", "ssh_key", "work_dir"))
     return {
         "mirror_dir": os.path.expanduser(mirror) if mirror else "",
         "desktop_path": os.path.normpath(desktop) if desktop else "",
+        "work_dir": os.path.expanduser(work) if work else None,
         "ssh_host": host, "ssh_user": user or getpass.getuser(), "ssh_port": int(get("ssh_port", 22)),
         "ssh_key": os.path.expanduser(key) if key else "", "wol_command": str(get("wol_command")).strip(),
         "ssh_wait_timeout": int(get("ssh_wait_timeout", 90)),
         "inhibit_exec": str(get("inhibit_exec", "inhibit-exec")).strip(),
         "allowlist": allow or DEFAULT_ALLOWLIST,
+        "syncthing_url": str(get("syncthing_url")).strip().rstrip("/"),
+        "syncthing_api_key": str(get("syncthing_api_key")).strip(),
+        "syncthing_folder": str(get("syncthing_folder")).strip(),
+        "desktop_device_id": str(get("desktop_device_id")).strip(),
+        "sync_wait_timeout": int(get("sync_wait_timeout", 120)),
     }
 
 
@@ -111,8 +127,37 @@ def _wake_and_wait(cfg: dict[str, Any]) -> None:
     )
 
 
-def _rmtree(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
+def _syncthing(cfg: dict[str, Any], path: str, method: str = "GET", timeout: float = 10, **params: Any) -> dict:
+    query = urllib.parse.urlencode({"folder": cfg["syncthing_folder"], **params}, doseq=True)
+    req = urllib.request.Request(
+        f"{cfg['syncthing_url']}{path}?{query}", method=method, headers={"X-API-Key": cfg["syncthing_api_key"]}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read()
+    return json.loads(body) if body.strip() else {}
+
+
+def _wait_desktop_synced(cfg: dict[str, Any]) -> None:
+    """Pi->desktop barrier: the desktop device must have everything the Pi's Syncthing has."""
+    deadline = time.monotonic() + cfg["sync_wait_timeout"]
+    while True:
+        try:
+            c = _syncthing(cfg, "/rest/db/completion", device=cfg["desktop_device_id"])
+            if c["completion"] == 100 and c["needItems"] == 0 and c.get("needDeletes", 0) == 0:
+                return
+            state = f"completion {c['completion']}%, {c['needItems']} items, {c.get('needDeletes', 0)} deletes pending"
+        except (OSError, ValueError, KeyError) as e:
+            state = f"Syncthing API error: {e}"
+        if time.monotonic() >= deadline:
+            raise EnvironmentConnectionError(
+                f"Desktop not in sync with the Pi mirror after {cfg['sync_wait_timeout']}s ({state}); "
+                "refusing to run on a stale desktop"
+            )
+        time.sleep(1)
+
+
+def _rmtree(path: Path | str, ignore_errors: bool = True) -> None:
+    if os.path.isdir(path) and not os.path.islink(path):
         with contextlib.suppress(OSError):
             os.chmod(path, 0o700)
         for root, dirs, _ in os.walk(path):
@@ -121,13 +166,59 @@ def _rmtree(path: Path) -> None:
                 if not os.path.islink(entry):
                     with contextlib.suppress(OSError):
                         os.chmod(entry, 0o700)
-    shutil.rmtree(path, ignore_errors=True)
+    shutil.rmtree(path, ignore_errors=ignore_errors)
+
+
+def _remove(path: str) -> None:
+    if os.path.isdir(path) and not os.path.islink(path):
+        _rmtree(path, ignore_errors=False)
+    elif os.path.lexists(path):
+        os.unlink(path)
+
+
+def _opaque(path: str) -> bool:
+    for ns in ("trusted", "user"):  # user.* when the overlay was mounted unprivileged (userxattr)
+        with contextlib.suppress(OSError):
+            if os.getxattr(path, f"{ns}.overlay.opaque", follow_symlinks=False) == b"y":
+                return True
+    return False
+
+
+def _commit(upper: str, lower: str, changed: list[str] | None, rel: str = "") -> None:
+    """Apply an overlay upper dir onto its lower dir; append the top-most changed paths to *changed*."""
+    for entry in os.scandir(upper):
+        src, dst, r = entry.path, os.path.join(lower, entry.name), os.path.join(rel, entry.name)
+        st = entry.stat(follow_symlinks=False)
+        kind = stat.S_IFMT(st.st_mode)
+        whiteout = kind == stat.S_IFCHR and st.st_rdev == 0
+        if not whiteout and kind not in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK):
+            continue  # fifos, sockets, devices: Syncthing doesn't sync them either
+        merge = kind == stat.S_IFDIR and os.path.isdir(dst) and not os.path.islink(dst) and not _opaque(src)
+        record = not merge or stat.S_IMODE(os.stat(dst).st_mode) != stat.S_IMODE(st.st_mode)
+        if record and changed is not None:
+            changed.append(r)
+        if not merge:
+            _remove(dst)
+        if whiteout:
+            continue
+        if kind == stat.S_IFDIR:
+            if not merge:
+                os.mkdir(dst)
+            _commit(src, dst, None if record else changed, r)
+        elif kind == stat.S_IFLNK:
+            os.symlink(os.readlink(src), dst)
+        else:
+            shutil.copyfile(src, dst)
+        if kind != stat.S_IFLNK:
+            os.chmod(dst, stat.S_IMODE(st.st_mode))
+        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
 
 
 class DesktopEnvironment(SSHEnvironment):
     def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int) -> None:
         self._cfg = cfg
         self._wake_lock = threading.Lock()
+        self._synced = False
         super().__init__(
             host=cfg["ssh_host"], user=cfg["ssh_user"], cwd=cwd, timeout=timeout,
             port=cfg["ssh_port"], key_path=cfg["ssh_key"], sync_files=False, persistent=False,
@@ -150,6 +241,9 @@ class DesktopEnvironment(SSHEnvironment):
                         sock.unlink()
                 if not _port_open(self._cfg["ssh_host"], self._cfg["ssh_port"]):
                     _wake_and_wait(self._cfg)
+            if dead or not self._synced:
+                _wait_desktop_synced(self._cfg)
+                self._synced = True
         return super().execute(command, cwd=cwd, **kwargs)
 
 
@@ -160,14 +254,16 @@ class PiEnvironment(BaseEnvironment):
     def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int) -> None:
         self._cfg = cfg
         self._desktop: DesktopEnvironment | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._unscanned: set[str] = set()
+        self._work_root = Path(tempfile.mkdtemp(prefix="sleepwalk-", dir=cfg["work_dir"]))
         desktop = cfg["desktop_path"]
         super().__init__(cwd=_resolve_cwd(cwd, desktop), timeout=timeout, persist_env=False)
 
-        self._work_root = Path(tempfile.mkdtemp(prefix="sleepwalk-"))
-        bin_dir, tmp_dir, env_sh = self._work_root / "bin", self._work_root / "tmp", self._work_root / "env.sh"
-        bin_dir.mkdir()
-        tmp_dir.mkdir()
+        os.makedirs(desktop, exist_ok=True)  # overlay mount point
+        bin_dir, env_sh = self._work_root / "bin", self._work_root / "env.sh"
+        for d in (bin_dir, self._work_root / "tmp", self._work_root / "flag"):
+            d.mkdir()
         env_sh.write_text(_BASH_ENV, encoding="utf-8")
 
         path_dirs = [*os.environ.get("PATH", "").split(":"), *_SYS_BIN_DIRS]
@@ -179,37 +275,33 @@ class PiEnvironment(BaseEnvironment):
             if target and _is_sys_path(os.path.realpath(target)):
                 (bin_dir / name).symlink_to(target)
 
-        prefix = [
-            shutil.which("bwrap") or "bwrap",
-            "--unshare-net", "--unshare-pid", "--die-with-parent", "--new-session", "--clearenv",
-        ]
-        for d in _SYS_DIRS:
-            if os.path.islink(d):
-                prefix.extend(["--symlink", os.readlink(d), d])
-            elif os.path.isdir(d):
-                prefix.extend(["--ro-bind", d, d])
-        prefix.extend([
-            "--dev", "/dev", "--proc", "/proc", "--bind", str(tmp_dir), "/tmp",
-            "--ro-bind", str(bin_dir), "/.sleepwalk/bin", "--ro-bind", str(env_sh), "/.sleepwalk/env.sh",
-            "--setenv", "PATH", "/.sleepwalk/bin", "--setenv", "HOME", desktop,
-            "--setenv", "TMPDIR", "/tmp", "--setenv", "LANG", os.environ.get("LANG", "C.UTF-8"),
-            "--setenv", "BASH_ENV", "/.sleepwalk/env.sh", "--setenv", "_SW_CNF", "/.sleepwalk/flag/cnf",
-        ])
-        self._bwrap_prefix = prefix
+        self._unshare = [shutil.which("unshare") or "unshare", "--mount", "--propagation", "private",
+                         "--pid", "--fork", "--kill-child"]
+        self._overlay_opts = "redirect_dir=off,metacopy=off"  # keep every change fully inside upper
+        if os.geteuid() != 0:  # unprivileged: user namespace, user.* overlay xattrs
+            self._unshare.insert(1, "--map-root-user")
+            self._overlay_opts += ",userxattr"
+        self._env = {
+            "PATH": str(bin_dir), "HOME": desktop, "TMPDIR": self.get_temp_dir(),
+            "LANG": os.environ.get("LANG", "C.UTF-8"), "BASH_ENV": str(env_sh),
+            "_SW_CNF": str(self._work_root / "flag" / "cnf"),
+        }
+
+    def get_temp_dir(self) -> str:
+        return str(self._work_root / "tmp")
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120, stdin_data: str | None = None):
         cmd_dir = Path(tempfile.mkdtemp(prefix="cmd-", dir=self._work_root))
         upper, work, flag_dir = cmd_dir / "u", cmd_dir / "w", cmd_dir / "f"
         for d in (upper, work, flag_dir):
             d.mkdir()
+        opts = f"lowerdir={self._cfg['mirror_dir']},upperdir={upper},workdir={work},{self._overlay_opts}"
         argv = [
-            *self._bwrap_prefix, "--bind", str(flag_dir), "/.sleepwalk/flag",
-            "--overlay-src", self._cfg["mirror_dir"], "--overlay", str(upper), str(work), self._cfg["desktop_path"],
-            "--remount-ro", "/", "--chdir", self._cfg["desktop_path"],
-            "--", "/bin/bash", "--noprofile", "--norc", "-c", cmd_string,
+            *self._unshare, "--", "/bin/sh", "-c", _NS_SCRIPT, "sh", shutil.which("mount") or "/bin/mount",
+            opts, self._cfg["desktop_path"], str(flag_dir), str(self._work_root / "flag"), cmd_string,
         ]
         try:
-            proc = _popen_bash(argv, stdin_data)
+            proc = _popen_bash(argv, stdin_data, env=self._env)
         except BaseException:
             _rmtree(cmd_dir)
             raise
@@ -220,45 +312,79 @@ class PiEnvironment(BaseEnvironment):
         cmd: _CmdRun | None = getattr(proc, "_sw_cmd", None)
         try:
             res = super()._wait_for_process(proc, *args, **kwargs)
-            if cmd is not None:
-                res["_sw_dirty"] = cmd.cnf.is_file() or any(cmd.upper.iterdir())
-            return res
-        finally:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 if proc.poll() is None:
                     proc.wait(timeout=2)
+            rc = res.get("returncode")
+            if cmd is None or res.get("hermes_interrupted") or res.get("hermes_timed_out"):
+                return res  # interrupted/timed-out Pi commands are rolled back
+            if cmd.cnf.is_file() or rc == 127 or (rc == 126 and self._cwd_marker in res.get("output", "")):
+                res["_sw_switch"] = True
+                return res
+            changed: list[str] = []
+            try:
+                _commit(str(cmd.upper), self._cfg["mirror_dir"], changed)
+            except OSError as e:
+                raise EnvironmentConnectionError(
+                    f"Committing Pi changes to {self._cfg['mirror_dir']} failed ({e}); the mirror may be partially updated"
+                ) from e
+            if changed:
+                with self._lock:
+                    self._unscanned.update(changed)
+                try:
+                    self._flush_scans()
+                except (OSError, ValueError) as e:
+                    res["output"] = res.get("output", "") + (
+                        f"\n[sleepwalk: Syncthing scan failed ({e}); retried before the next command]"
+                    )
+            return res
+        finally:
             if cmd is not None:
                 _rmtree(cmd.root)
+
+    def _flush_scans(self) -> None:
+        with self._lock:
+            subs = sorted(self._unscanned)
+            for i in range(0, len(subs), 50):
+                _syncthing(self._cfg, "/rest/db/scan", "POST", timeout=600, sub=subs[i:i + 50])
+            self._unscanned.difference_update(subs)
+
+    def _mirror_stale(self) -> str:
+        try:
+            self._flush_scans()
+            need = _syncthing(self._cfg, "/rest/db/status")["needTotalItems"]
+        except (OSError, ValueError, KeyError) as e:
+            return f"Syncthing API unusable: {e}"
+        return f"mirror still needs {need} items" if need else ""
 
     def _switch(self, cwd: str) -> DesktopEnvironment:
         with self._lock:
             if self._desktop is None:
+                try:
+                    self._flush_scans()
+                except (OSError, ValueError) as e:
+                    raise EnvironmentConnectionError(f"Syncthing scan of Pi changes failed ({e}); not switching") from e
                 _wake_and_wait(self._cfg)
                 self._desktop = DesktopEnvironment(self._cfg, cwd=cwd, timeout=self.timeout)
             return self._desktop
 
-    def _run_desktop(self, desktop: DesktopEnvironment, command: str, cwd: str, kwargs: dict) -> dict:
+    def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
+        if self._desktop is None and not _BG_RE.search(command):
+            stale = self._mirror_stale()
+            if stale:
+                logger.info("sleepwalk: switching to desktop: %s", stale)
+            else:
+                prev_cwd = self.cwd
+                # A command handed to the background mid-run could not be committed: keep it foreground.
+                pi_kwargs = {k: v for k, v in kwargs.items() if k != "yield_handler"}
+                res = super().execute(command, cwd=cwd, **pi_kwargs)
+                if not res.pop("_sw_switch", False):
+                    return res
+                self.cwd = prev_cwd
+        desktop = self._switch(self.cwd)
         res = desktop.execute(command, cwd=cwd or self.cwd, **kwargs)
         self.cwd = desktop.cwd
         return res
-
-    def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
-        if self._desktop is not None:
-            return self._run_desktop(self._desktop, command, cwd, kwargs)
-        if _BG_RE.search(command):
-            return self._run_desktop(self._switch(self.cwd), command, cwd, kwargs)
-        prev_cwd = self.cwd
-        res = super().execute(command, cwd=cwd, **kwargs)
-        dirty = res.pop("_sw_dirty", False)
-        rc = res.get("returncode")
-        should_switch = (
-            not res.get("hermes_interrupted")
-            and (dirty or rc == 127 or (rc == 126 and res.get("cwd_observed")))
-        )
-        if not should_switch:
-            return res
-        self.cwd = prev_cwd
-        return self._run_desktop(self._switch(prev_cwd), command, cwd, kwargs)
 
     def cleanup(self) -> None:
         if self._desktop is not None:
@@ -277,7 +403,7 @@ class SleepwalkProvider(TerminalEnvironmentProvider):
 
     @property
     def description(self) -> str:
-        return "Read-only bwrap mirror on the Pi; wakes desktop via WoL and switches to inhibited SSH on demand."
+        return "Overlay on the Pi's Syncthing mirror, committed back; wakes the desktop via WoL when needed."
 
     @property
     def default_cwd(self) -> str | None:
@@ -286,8 +412,9 @@ class SleepwalkProvider(TerminalEnvironmentProvider):
     def is_available(self) -> bool:
         c = _load_cfg(self._ctx)
         return bool(
-            shutil.which("bwrap") and c["mirror_dir"] and os.path.isdir(c["mirror_dir"])
+            shutil.which("unshare") and shutil.which("mount") and c["mirror_dir"] and os.path.isdir(c["mirror_dir"])
             and c["desktop_path"] and os.path.isabs(c["desktop_path"]) and c["ssh_host"]
+            and c["syncthing_url"] and c["syncthing_folder"] and c["desktop_device_id"]
         )
 
     def create_environment(self, *, cwd: str, timeout: int, task_id: str = "default", **kwargs: Any):

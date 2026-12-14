@@ -7,11 +7,11 @@ config_schema:
   mirror_dir:
     type: str
     required: true
-    description: Local mirror directory of the desktop workspace on the Pi
+    description: Syncthing-synced mirror of desktop_path on the Pi (overlay lower dir, commit target)
   desktop_path:
     type: str
     required: true
-    description: Real workspace path on the desktop (also the bwrap overlay mount point)
+    description: Real workspace path on the desktop (also the overlay mount point on the Pi)
   ssh_host:
     type: str
     required: true
@@ -43,3 +43,27 @@ config_schema:
   allowlist:
     type: list
     description: Commands allowed on PATH during the Pi phase
+  work_dir:
+    type: str
+    default: ""
+    description: Local dir for per-command overlay upper/work dirs (not on overlayfs; default system temp)
+  syncthing_url:
+    type: str
+    required: true
+    description: Syncthing REST API base URL as seen from Hermes (e.g. http://127.0.0.1:8384)
+  syncthing_api_key:
+    type: str
+    required: true
+    description: Syncthing API key (X-API-Key)
+  syncthing_folder:
+    type: str
+    required: true
+    description: Syncthing folder ID of mirror_dir
+  desktop_device_id:
+    type: str
+    required: true
+    description: Syncthing device ID of the desktop
+  sync_wait_timeout:
+    type: int
+    default: 120
+    description: Seconds to wait for the desktop to receive Pi changes before running a command there

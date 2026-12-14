@@ -1,75 +1,100 @@
 # hermes-sleepwalk
 
-A small Hermes terminal backend plugin: run read-only work on an always-on Pi against a local
-mirror in `bwrap`, and wake the desktop (WoL) + switch to `inhibit-exec`-wrapped SSH on the first
-write, missing command, or background job.
+A small Hermes terminal backend plugin: run work on an always-on Pi in an overlay over a
+Syncthing mirror of the desktop's workspace and commit the result back to the mirror; wake the
+desktop (WoL) and switch to `inhibit-exec`-wrapped SSH when a command needs the desktop, the mirror
+is stale, or a job goes to the background.
 
 ## How it works
 
 1. **Phase at environment creation (no persisted state):** quick TCP connect to the desktop's SSH
    port. If it answers → **Desktop phase** directly; otherwise → **Pi phase**.
-2. **Pi phase (read-only cache):** `uses_host_filesystem = False`, so Hermes' file tools go through
-   `execute()` too. Each command runs in `bwrap` (`--unshare-net --unshare-pid --die-with-parent
-   --new-session --clearenv`) with the mirror overlaid at `desktop_path` using a fresh throwaway
-   upper dir, a per-session temp dir bound at `/tmp`, `--remount-ro /` after the mounts, and `PATH`
-   restricted to symlinks for the allowlist.
-   - Read-only rationale: once you modify files you'll want to run them, so the Pi never keeps
-     edits or replays a changeset.
-   - **Switch triggers:** if the command exits 127, exits 126 (e.g. missing exec bit or wrong-arch
-     binary, excluding the wrapper's own failed `cd`), trips `command_not_found_handle` or a
-     missing-command `command -v`/`type`/`hash` lookup (catching masked misses like `foo || true`
-     and `execute_code`'s `command -v python3`), or leaves the throwaway upper dir non-empty, its
-     output and upper dir are discarded and the session switches one-way to the desktop and re-runs
-     the command there. Interrupted commands (`hermes_interrupted`) do not switch.
-   - **Writes outside `desktop_path`:** `/` is remounted read-only after mounting `/tmp` and
-     `desktop_path`, so writes outside `desktop_path` fail loudly (`Read-only file system`) and do
-     not wake the desktop (`/dev` and `/dev/shm` remain writable, and writes there are lost).
-   - **`/tmp` lifetime:** `/tmp` is backed by a per-session directory under the Pi work root, so
-     files written there (including Hermes spill files) survive across Pi commands in the same
-     session, but do **not** survive the switch to the desktop.
-   - **Background jobs:** Hermes `background=true` commands switch immediately. Inline `&` jobs
-     inside a Pi command are killed when the command exits (`--unshare-pid`) and any later writes
-     they would have made are lost.
-   - Throwaway upper/work dirs are always deleted (non-symlink directories are chmodded before
-     removal, never symlinks).
-3. **Switch (under a lock, once):** run `wol_command`, wait for the desktop's SSH port, create the
-   desktop environment, and swap it in.
+2. **Pi phase.** `uses_host_filesystem = False`, so Hermes' file tools go through `execute()` too.
+   Per command:
+   - **Stale check:** `GET /rest/db/status?folder=…`; if `needTotalItems > 0` the mirror is behind
+     the desktop → switch (no local run). Syncthing unreachable or erroring counts as stale.
+   - **Run:** `unshare --mount --propagation private --pid --fork --kill-child` mounts a plain
+     overlayfs (lower = `mirror_dir`, fresh upper/work dirs under the Pi work root,
+     `redirect_dir=off,metacopy=off`) at `desktop_path`. The mount is private to the command, so
+     neither the rest of the container nor Syncthing sees it; the pid namespace kills stray
+     background jobs when the command exits. `PATH` is a directory of symlinks to the allowlisted
+     system binaries (so e.g. `make`/`gcc` never put aarch64 artefacts into the tree). Writes
+     outside `desktop_path` simply happen in the container.
+   - **Needs the desktop** (exit 127; exit 126 except the wrapper's own failed `cd`;
+     `command_not_found_handle` or a missing-command `command -v`/`type`/`hash`, which also catches
+     masked misses like `foo || true`): the upper dir is discarded and the command runs once on the
+     desktop after the switch.
+   - **Otherwise** (any other exit code, failing tests included) the upper dir is **committed**
+     into `mirror_dir`: whiteouts delete the lower path, opaque dirs replace the lower dir
+     wholesale, files/symlinks/dirs are copied with mode and mtime. Then Syncthing is told exactly
+     what changed: `POST /rest/db/scan?folder=…&sub=…` for each top-most changed path (no full
+     rescan, no reliance on its watcher). A failed scan is reported in the output and retried
+     before the next command and before any switch.
+   - Interrupted or timed-out Pi commands are rolled back (upper discarded) and do not switch.
+   - Hermes `background=true` commands switch immediately; a Pi command is never handed to the
+     background mid-run (it couldn't be committed).
+3. **Switch (under a lock, once):** flush pending scans, run `wol_command`, wait for the desktop's
+   SSH port, swap in the desktop environment.
 4. **Desktop phase (SSH):** Hermes' `SSHEnvironment` with `sync_files=False`, `persistent=False`,
    `-o ServerAliveInterval=5 -o ServerAliveCountMax=2`, and every SSH command prefixed with
    `inhibit-exec --` so logind holds an `idle` block inhibitor for the entire process tree (`nohup`
-   jobs included) until the last descendant exits. Before each command (under a lock), a cheap
-   `true` check runs over SSH; on exit 255 or timeout, stale ControlMaster sockets are unlinked
-   and, if the SSH port is closed, WoL runs and waits for it. The command itself then runs once
-   and is never re-run.
+   jobs included). Before each command (under a lock) a cheap `true` runs over SSH; on exit 255 or
+   timeout, stale ControlMaster sockets are unlinked and, if the SSH port is closed, WoL runs. The
+   command itself runs once and is never re-run.
+   - **Pi→desktop barrier:** before the first desktop command and after any reconnect, wait until
+     `GET /rest/db/completion?folder=…&device=<desktop_device_id>` reports `completion == 100` and
+     nothing needed. On `sync_wait_timeout` the command fails with an error and does not run on a
+     stale desktop.
 
-## Mirror & stale-write notes
+## Caveats
 
-- **Keeping the mirror fresh is the owner's job** (e.g. a periodic sync on the Pi running more
-  often than the desktop's idle timeout). This plugin only reads the mirror.
-- **Preserve file modes when syncing:** the mirror sync should preserve permissions (e.g.
-  `rsync -a`, or `rclone` with `--metadata`/`-M` on SFTP); otherwise scripts lose their execute
-  bit and trigger unnecessary exit-126 switches.
-- **Hermes write guards (`file_tools_read_tracking.py` / `file_tools_write_guards.py`):** on host
-  files, `write_file` refuses to overwrite a file whose mtime/SHA-256 changed since `read_file`
-  (`_stale_overwrite_blocker`). However, those guards `stat()` the controller host (the Pi) and
-  skip recording `full_write_baselines` when `uses_host_filesystem = False` — so when `desktop_path`
-  does not exist on the Pi they are a no-op (mirror-vs-desktop drift is not caught by `write_file`,
-  though `patch` still fails if `old_string` no longer matches), and if the exact `desktop_path`
-  *does* exist locally on the Pi, `write_file` falsely refuses overwrites of existing files.
+- **Commit is not atomic.** A crash or I/O error mid-commit leaves the mirror partially updated
+  (the error is raised to the agent). Concurrent Pi commands each have their own overlay; their
+  commits race per path (last writer wins), and a commit changes the lower dir under other
+  running overlays (overlayfs then shows unspecified but harmless results).
+- **Special files** (fifos, sockets, devices) are not committed; Syncthing doesn't sync them either.
+  Hard links are committed as separate files. File ownership is not preserved.
+- **Mirror `noexec`:** with `mirror_dir` on a `noexec` mount, executing files from the tree fails
+  with 126 and moves the command to the desktop (it would be the wrong architecture anyway).
+- **Freshness assumption:** the mirror is treated as current when the Pi's Syncthing needs nothing.
+  That holds because the desktop only suspends after an idle timeout, long enough to announce its
+  changes; edits the desktop never announced are invisible to the Pi.
+- **Hermes write guards** (`_stale_overwrite_blocker`) stat the Pi, where `desktop_path` is just an
+  empty mount point, so they are a no-op for this backend.
 
 ## Setup & config
 
-- Put `inhibit-exec` on `PATH` on the desktop (requires `uv`; depends on `jeepney`), or set
+- **Container privileges (Pi):** root with `CAP_SYS_ADMIN` and an AppArmor profile that allows
+  `mount` (overlay and bind). Non-root also works where unprivileged user namespaces are allowed
+  (then `--map-root-user` and the `userxattr` overlay option are used; that's how the tests run).
+- **Pi binaries:** util-linux `unshare` (busybox lacks `--kill-child`) and `mount`; `ripgrep`
+  system-wide (only binaries in system directories are exposed, so without `rg` every first search
+  wakes the desktop).
+- **`work_dir`** (Pi work root for upper/work dirs and per-session temp files) must not be on
+  overlayfs — a container's root filesystem usually is. Use e.g. a directory on the data disk
+  outside the Syncthing folder (`/mnt/DATA/.sleepwalk`).
+- **Syncthing:** `mirror_dir` is a send-receive folder shared with the desktop. Keep permission
+  syncing on (`ignorePerms: false`) or scripts lose their exec bit and cause 126 switches.
+- **Desktop:** put `inhibit-exec` on `PATH` (requires `uv`; depends on `jeepney`), or set
   `inhibit_exec` to its full path.
-- Install `ripgrep` (`rg`) system-wide on the Pi (e.g. `apt install ripgrep`): only binaries in
-  system directories are exposed in the Pi sandbox, so without a system `rg` every first search
-  wakes the desktop.
 - Configure via `plugins.entries.sleepwalk.settings` (see `sleepwalk/plugin.yaml`) or `SLEEPWALK_*`
-  env vars (env takes precedence): `mirror_dir`, `desktop_path`, `ssh_host` (`host` or `user@host`;
-  resolvable hostname/IP for TCP probes), `ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`,
-  `ssh_wait_timeout` (90), `inhibit_exec` (`inhibit-exec`), `allowlist`.
+  env vars (env takes precedence): `mirror_dir`, `desktop_path`, `work_dir`, `ssh_host` (`host` or
+  `user@host`; resolvable for TCP probes), `ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`,
+  `ssh_wait_timeout` (90), `inhibit_exec` (`inhibit-exec`), `allowlist`, `syncthing_url`,
+  `syncthing_api_key`, `syncthing_folder`, `desktop_device_id`, `sync_wait_timeout` (120).
 - Default allowlist:
   `bash sh cat ls rg find sort awk grep tr xargs mktemp mv wc head tail sed cut base64 sha256sum stat chmod mkdir rm readlink dirname uname`.
+
+## Tests
+
+`tests/` uses real overlayfs (`unshare -r`), real processes and sshd, and a real pair of throwaway
+Syncthing instances on loopback (watchers and periodic rescans off, so only the plugin's explicit
+scans propagate commits) for the barrier tests. Other tests use a tiny real HTTP endpoint answering
+"fresh/complete" and recording scanned paths, since they need the mirror and desktop to differ.
+
+```
+<hermes venv>/bin/python -m unittest discover -s tests -v
+```
 
 ## Hermes internals used
 
@@ -80,11 +105,11 @@ write, missing command, or background job.
     `background=true` — **most fragile** (a format change silently breaks immediate switching).
   - `SSHEnvironment._build_ssh_command` (inject `ServerAlive*` options and `inhibit-exec --`)
   - `SSHEnvironment._run_ssh` (pre-command `true` health check in `DesktopEnvironment.execute`)
-  - `SSHEnvironment._control_sockets` (unlink stale ControlMaster and sibling `SendEnv` sockets
-    when the health check fails)
-  - `tools.environments.base_output._popen_bash` (spawn `bwrap` with Hermes' async stdin piping)
-  - `BaseEnvironment._wait_for_process` (check dirty/cnf flags and clean up overlay dirs; marked
-    "not overridden" in Hermes)
-  - `BaseEnvironment._run_bash` (documented subclass hook)
+  - `SSHEnvironment._control_sockets` (unlink stale ControlMaster sockets when the check fails)
+  - `tools.environments.base_output._popen_bash` (spawn `unshare` with Hermes' async stdin piping)
+  - `BaseEnvironment._wait_for_process` (decide switch/commit and clean up overlay dirs; marked
+    "not overridden" in Hermes), `BaseEnvironment._cwd_marker` (tell the wrapper's failed `cd`
+    apart from a command's exit 126), the `execute()` `yield_handler` kwarg (dropped in Pi phase)
+  - `BaseEnvironment._run_bash` and `get_temp_dir` (documented subclass hooks)
   - `tools.environments.ssh.SSHEnvironment` (subclassed for desktop execution)
-  - `tools.environments.base.EnvironmentConnectionError` (raised on WoL/SSH wake failure)
+  - `tools.environments.base.EnvironmentConnectionError` (wake, barrier and commit failures)
