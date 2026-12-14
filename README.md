@@ -1,11 +1,185 @@
 # hermes-sleepwalk
 
-A small Hermes terminal backend plugin: run work on an always-on Pi in an overlay over a
-Syncthing mirror of the desktop's workspace and commit the result back to the mirror; wake the
-desktop (WoL) and switch to `inhibit-exec`-wrapped SSH when a command needs the desktop, the mirror
-is stale, or a job goes to the background.
+**Let your PC sleep. Keep its power.**
 
-## How it works
+[Hermes](https://github.com/NousResearch/hermes-agent) is most useful when it's always
+reachable — from Telegram, from your phone, at 3 a.m. But leaving a big desktop on all day just so
+an agent *might* need it wastes power and makes noise. Moving the agent to a Raspberry Pi keeps it
+reachable, but then it can't build your code, run your tests or touch your GPU.
+
+sleepwalk is a Hermes terminal backend that gives you both:
+
+- **Hermes lives on a small always-on box** (a Pi, a NAS, a Home Assistant machine).
+- **Light work stays there.** Reading code, searching, editing files, `git` and `gh` run on the
+  Pi, against a [Syncthing](https://syncthing.net) copy of your desktop's workspace. Your
+  desktop keeps sleeping.
+- **Heavy work wakes the desktop.** The moment a command needs something the Pi doesn't have
+  (`cargo`, `pytest`, `make`, a GPU…), sleepwalk sends a Wake-on-LAN packet, waits for SSH,
+  makes sure the desktop has every change the Pi made, and runs the command there.
+- **The desktop stays awake while it works, and only then.** Every remote command holds a
+  logind idle inhibitor, so the desktop won't suspend in the middle of a build, and goes back to
+  sleep on its normal idle timer once Hermes is done.
+
+From the agent's point of view it's one ordinary terminal. It doesn't need to know where its
+commands run.
+
+## How a session flows
+
+1. A new conversation starts. If the desktop answers on SSH, the session goes straight to the
+   desktop. Otherwise it starts on the Pi.
+2. On the Pi, each command runs in a private overlay over the synced workspace. When it
+   finishes, its file changes are written back into the Syncthing folder and synced to the
+   desktop the next time it's awake.
+3. The first command the Pi can't run (exit 127, "command not found") throws away its own
+   changes, wakes the desktop and runs again there. From then on the session stays on the
+   desktop.
+
+The Pi only gets a small allowlist of programs (shell basics, coreutils, `rg`, `git`, `gh`,
+`jq`, …), so nothing accidentally builds aarch64 artefacts into your tree.
+
+## Setup
+
+You need:
+
+- **A desktop** (Linux with systemd-logind) that suspends when idle, can be woken over the
+  network, and runs an SSH server.
+- **An always-on Linux box** running Hermes (≥ 0.23), with root plus `CAP_SYS_ADMIN` or
+  unprivileged user namespaces, and util-linux `unshare`/`mount` (busybox's lack
+  `--kill-child`).
+- **Syncthing** on both, sharing the workspace you want Hermes to work in (e.g. `~/code`).
+
+The examples below use `~/code` on a desktop called `desktop` (user `me`), and a Pi that keeps
+the synced copy at `/srv/code`. Replace these with your own paths and names.
+
+### 1. Desktop: SSH, Wake-on-LAN, inhibit-exec
+
+- **SSH.** Make a key for Hermes on the Pi and add the public half to `~/.ssh/authorized_keys`
+  on the desktop. Check that `ssh -i <key> me@desktop true` works from the Pi without a prompt.
+  Use an address the Pi can resolve: sleepwalk probes the SSH port to tell whether the desktop
+  is awake.
+- **Wake-on-LAN.** Turn it on in the BIOS/UEFI and on the network card
+  (`ethtool -s <iface> wol g`, or the "Wake on LAN" setting in NetworkManager). Then suspend
+  the desktop and check that `wakeonlan <MAC>` on the Pi wakes it. Any command that wakes the
+  desktop will do (e.g. a call to Home Assistant's `wake_on_lan.send_magic_packet`).
+- **Suspend on idle.** Use your desktop environment's normal power settings. sleepwalk doesn't
+  suspend anything itself, it only holds the desktop awake while a command is running.
+- **inhibit-exec.** Copy [`inhibit-exec`](inhibit-exec) somewhere on the desktop's `PATH`
+  (e.g. `~/.local/bin/`). It is a `uv run --script` file, so the desktop needs
+  [uv](https://docs.astral.sh/uv/). `inhibit-exec -- sleep 60 & systemd-inhibit --list` should
+  list an `idle` block.
+- **Reverse path (optional).** Tools on the Pi sometimes print real paths such as
+  `/mnt/sleepwalk/code/...`. `sudo mkdir -p /mnt/sleepwalk && sudo ln -s ~/code
+  /mnt/sleepwalk/code` makes those paths work on the desktop too.
+
+### 2. Syncthing
+
+- Share the workspace folder between the desktop and the Pi, **Send & Receive on both sides**.
+  A Receive Only folder on the Pi silently drops everything Hermes does there, and the desktop
+  then waits forever for changes that never arrive.
+- Leave permission syncing on (`ignorePerms: false`). Otherwise scripts lose their exec bit.
+- Write down three things: the **folder ID**, the **desktop's device ID** (Actions → Show ID on
+  the desktop) and the **Pi Syncthing's API key** (Actions → Settings → General on the Pi).
+- The Pi's REST API must be reachable from Hermes (default `http://127.0.0.1:8384`).
+- Desktop suspends are safe because the desktop only suspends after its idle timeout, which
+  gives Syncthing time to send its last changes. Don't suspend it straight after saving.
+
+### 3. Hermes on the always-on box
+
+Install the plugin by putting its `sleepwalk/` directory in Hermes' plugin directory and enabling
+it:
+
+```sh
+git clone https://github.com/pepijndevos/hermes-sleepwalk ~/hermes-sleepwalk
+ln -s ~/hermes-sleepwalk/sleepwalk ~/.hermes/plugins/sleepwalk
+hermes plugins enable sleepwalk
+```
+
+Make it the terminal backend and configure it in `~/.hermes/config.yaml`:
+
+```yaml
+terminal:
+  backend: sleepwalk
+
+plugins:
+  entries:
+    sleepwalk:
+      settings:
+        desktop_path: /home/me/code           # the workspace on the desktop
+        mirror_dir: /srv/code                 # Syncthing's copy of it on the Pi
+        overlay_mount: /mnt/sleepwalk/code    # scratch mount point, must be under /mnt
+        work_dir: /srv/.sleepwalk             # overlay scratch space: not on overlayfs, not synced
+        pi_home: /srv/pi-home                 # HOME for Pi commands: persistent, not synced
+        ssh_host: desktop
+        ssh_user: me
+        ssh_key: /srv/pi-home/.ssh/desktop_key
+        wol_command: wakeonlan AA:BB:CC:DD:EE:FF
+        inhibit_exec: /home/me/.local/bin/inhibit-exec
+        syncthing_url: http://127.0.0.1:8384
+        syncthing_folder: <folder ID>
+        desktop_device_id: <desktop device ID>
+```
+
+Put the API key in `~/.hermes/.env` instead of the config:
+
+```sh
+SLEEPWALK_SYNCTHING_API_KEY=...
+```
+
+Every setting can also be given as a `SLEEPWALK_<NAME>` environment variable, and those win over
+`config.yaml`. Settings are read when a session starts, so a change applies from the next
+conversation on.
+
+**Credentials for the Pi.** Pi commands get a clean environment (`PATH`, `HOME`, `TMPDIR`,
+`LANG`) with `HOME=pi_home`. Hermes' own environment variables such as `GH_TOKEN` don't reach
+them. Log in once with that home:
+
+```sh
+HOME=/srv/pi-home gh auth login && HOME=/srv/pi-home gh auth setup-git
+HOME=/srv/pi-home git config --global user.name "Your Name"
+HOME=/srv/pi-home git config --global user.email you@example.com
+```
+
+`ssh` isn't on the Pi's allowlist (a command that wakes things up should run on the desktop).
+To push to ssh remotes from the Pi, give only git an explicit ssh command:
+
+```sh
+HOME=/srv/pi-home git config --global core.sshCommand \
+  "/usr/bin/ssh -i /srv/pi-home/.ssh/id_ed25519 -o IdentitiesOnly=yes \
+   -o UserKnownHostsFile=/srv/pi-home/.ssh/known_hosts -o StrictHostKeyChecking=accept-new"
+```
+
+If `pi_home` is left empty it defaults to `dirname(desktop_path)` (e.g. `/home/me`), so `~/code`
+works as-is. With your own `pi_home`, add `ln -s <desktop_path> <pi_home>/code`.
+
+**Install `ripgrep`** on the Pi, or every first search wakes the desktop.
+
+**Check it.** Let the desktop sleep, start a new conversation and ask Hermes to run
+`uname -m`: it should say `aarch64` (the Pi). Then ask for something the Pi doesn't have, such
+as `cargo --version`. The desktop should wake up, and `uname -m` now says `x86_64`.
+
+### Running Hermes in a container (Home Assistant)
+
+The Pi side mounts an overlay per command. In a container that needs root, `CAP_SYS_ADMIN` and
+an AppArmor profile that allows exactly those mounts: an overlay onto `overlay_mount` under
+`/mnt`, a bind of `mirror_dir` onto itself and that bind's read-only remount. Nothing else. The
+`sleepwalk` branch of the Home Assistant app
+[hermes-ha-addon](https://github.com/pepijndevos/hermes-ha-addon/tree/sleepwalk) ships such a
+profile (`hermes_agent/apparmor.txt`). It expects `overlay_mount` under `/mnt/sleepwalk/` and
+`mirror_dir` under `/media/datadisk/`, e.g. a data disk added through Home Assistant's *Local
+disk* storage (`/media/datadisk/code`, `/media/datadisk/.sleepwalk`). Adjust the paths there if
+yours differ. Use `pi_home: /config` there, so `gh`/`git` logins made in the app's terminal are
+the ones Pi commands use.
+
+The mounts that hold `overlay_mount`'s parent and `mirror_dir` must not be shared, or overlays
+would leak out of the command's namespace. sleepwalk checks this at start. A container's root
+filesystem is private, and the Supervisor maps `/media` as `rslave`, which is fine. Without root,
+unprivileged user namespaces work too (that's how the tests run).
+
+---
+
+The rest of this README is the detailed design, for the curious and for contributors.
+
+## How it works (in detail)
 
 1. **Phase at environment creation (no persisted state):** quick TCP connect to the desktop's SSH
    port. If it answers → **Desktop phase** directly; otherwise → **Pi phase**.
@@ -98,52 +272,21 @@ is stale, or a job goes to the background.
 - **Hermes write guards** (`_stale_overwrite_blocker`) stat the Pi, where `desktop_path` is just an
   empty mount point, so they are a no-op for this backend.
 
-## Setup & config
+## Configuration reference
 
-- **Container privileges (Pi):** root with `CAP_SYS_ADMIN` and an AppArmor profile that allows
-  only the three mounts the plugin makes: an overlay (`fstype=overlay`, source `overlay`) onto
-  `overlay_mount` under `/mnt` (e.g. `/mnt/sleepwalk/code`), a bind of `mirror_dir` onto itself,
-  and that bind's read-only remount. No other filesystem types, no other bind sources or targets,
-  no unmounting (the mounts go away with the command's namespace) and no propagation changes. The
-  Home Assistant app's `sleepwalk` branch
-  ([hermes-ha-addon](https://github.com/pepijndevos/hermes-ha-addon/tree/sleepwalk),
-  `hermes_agent/apparmor.txt`) ships such a profile, docker-default plus
-  `mount fstype=overlay overlay -> /mnt/sleepwalk/**` and bind/ro-remount rules for
-  `/media/datadisk/**`. Adjust those paths there if yours differ. `mirror_dir` and `work_dir` may
-  live under `/media`, e.g. a data disk added through Home Assistant's own *Local disk* storage
-  (`/media/datadisk/code`, `/media/datadisk/.sleepwalk`). The mounts holding `overlay_mount`'s
-  parent and `mirror_dir` must not be shared, or the overlays would leak out of the namespace; the
-  plugin checks this at start. The container's root filesystem is private, and the Supervisor
-  maps `/media` as `rslave`, which is fine. Non-root also works where unprivileged user namespaces
-  are allowed (then `--map-root-user` and the `userxattr` overlay option are used; that's how the
-  tests run).
-- **Pi binaries:** util-linux `unshare` (busybox lacks `--kill-child`) and `mount`; `ripgrep`
-  system-wide (only binaries in system directories are exposed, so without `rg` every first search
-  wakes the desktop).
-- **`work_dir`** (Pi work root for upper/work dirs and per-session temp files) must not be on
-  overlayfs — a container's root filesystem usually is. Use e.g. a directory on the data disk
-  outside the Syncthing folder (`/media/datadisk/.sleepwalk`).
-- **`pi_home`** (default `dirname(desktop_path)`, e.g. `/home/pepijn`, so `~/code/...` paths stay
-  right) is `HOME` for Pi commands and is created if missing; it must not be inside the synced
-  tree (checked at start). Pi credentials live there and never in the mirror: `git config
-  --global` (`~/.gitconfig`), `gh auth` (`~/.config/gh`), `~/.git-credentials`. A container-local
-  dir is lost on container restart: to keep them, point `pi_home` at persistent storage (e.g.
-  under `/data` or `/config` in the Home Assistant app).
-- **Syncthing:** `mirror_dir` is a send-receive folder shared with the desktop. Keep permission
-  syncing on (`ignorePerms: false`) or scripts lose their exec bit and cause 126 switches.
-- **Desktop:** put `inhibit-exec` on `PATH` (requires `uv`; depends on `jeepney`), or set
-  `inhibit_exec` to its full path.
-- Configure via `plugins.entries.sleepwalk.settings` (see `sleepwalk/plugin.yaml`) or `SLEEPWALK_*`
-  env vars (env takes precedence; `plugin.yaml` also supplies the defaults): `mirror_dir`, `desktop_path`, `overlay_mount`, `work_dir`, `ssh_host` (`host` or
-  `user@host`; resolvable for TCP probes), `pi_home`, `ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`,
-  `ssh_wait_timeout` (90), `inhibit_exec` (`inhibit-exec`), `allowlist`, `syncthing_url`,
-  `syncthing_api_key`, `syncthing_folder`, `desktop_device_id`, `sync_wait_timeout` (120).
-- Default allowlist (see `DEFAULT_ALLOWLIST`): shell and process basics, coreutils/text tools, `rg`,
-  `fd`, `tree`, `file`, `diff`/`patch`, `git`, `gh`, `jq`/`yq`/`tomlq`, `sqlite3`, checksums and
-  `tar`/`gzip`/`xz`/`zip`. `git`/`gh` use the Pi's own credentials from `pi_home`. An entry `name=alt` exposes `name`,
-  pointing at the binary `alt` when `name` itself isn't installed: the default `fd=fdfind` makes
-  Debian's `fdfind` available as `fd`. Names may only use `A-Za-z0-9._+[-` (not `.`/`..`);
-  an invalid entry fails environment creation with a clear error.
+All keys (see `sleepwalk/plugin.yaml` for descriptions and defaults): `mirror_dir`,
+`desktop_path`, `overlay_mount`, `work_dir`, `pi_home`, `ssh_host` (`host` or `user@host`),
+`ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`, `ssh_wait_timeout` (90), `inhibit_exec`
+(`inhibit-exec`), `allowlist`, `syncthing_url`, `syncthing_api_key`, `syncthing_folder`,
+`desktop_device_id`, `sync_wait_timeout` (120).
+
+**Allowlist.** The default (`DEFAULT_ALLOWLIST`) is shell and process basics,
+coreutils/text tools, `rg`, `fd`, `tree`, `file`, `diff`/`patch`, `git`, `gh`,
+`jq`/`yq`/`tomlq`, `sqlite3`, checksums and `tar`/`gzip`/`xz`/`zip`. Only binaries from system
+directories are used. An entry `name=alt` exposes `name` and points it at the binary `alt` when
+`name` itself isn't installed: the default `fd=fdfind` makes Debian's `fdfind` available as
+`fd`. Names may only use `A-Za-z0-9._+[-` (not `.`/`..`), and an invalid entry fails
+environment creation with a clear error.
 
 ## Tests
 
