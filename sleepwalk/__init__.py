@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # "name=alt" exposes *name*, falling back to the binary *alt* when *name* isn't installed.
 DEFAULT_ALLOWLIST = tuple("""
-    bash sh env printenv true false test [ expr which sleep timeout date uname nproc
+    bash sh env printenv true false test [ expr which sleep timeout date uname nproc whoami id hostname
     cat ls find rg fdfind fd=fdfind tree file stat du readlink realpath basename dirname
     grep sed awk tr cut sort uniq comm join paste nl rev tac fold fmt expand unexpand numfmt iconv
     head tail wc od strings xargs tee sponge
