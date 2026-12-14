@@ -2,7 +2,6 @@
 
 import concurrent.futures
 import contextlib
-import getpass
 import glob
 import json
 import os
@@ -17,12 +16,15 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import psutil
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HERMES_ROOT = Path.home() / ".hermes" / "hermes-agent"
@@ -62,42 +64,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 exec "$@"
-"""
-
-_LISTENER_SCRIPT = """#!/usr/bin/env python3
-import socket, sys
-s = socket.socket()
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", int(sys.argv[1])))
-s.listen(16)
-while True:
-    try:
-        c, _ = s.accept()
-        c.close()
-    except OSError:
-        break
-"""
-
-_WOL_SCRIPT = """#!/usr/bin/env python3
-import socket, subprocess, sys, time
-port, count_file, pid_file, delay, *cmd = sys.argv[1:]
-port, delay = int(port), float(delay)
-with open(count_file, "a") as f:
-    f.write("wol\\n")
-if delay:
-    time.sleep(delay)
-p = subprocess.Popen(
-    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-)
-with open(pid_file, "a") as f:
-    f.write(f"{p.pid}\\n")
-deadline = time.monotonic() + 5.0
-while time.monotonic() < deadline:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-            break
-    except OSError:
-        time.sleep(0.05)
 """
 
 
@@ -148,10 +114,6 @@ def _until(fn, timeout: float, what: str):
     raise AssertionError(f"timed out after {timeout}s waiting for {what}")
 
 
-def _wait_port(port: int, timeout: float = 5.0) -> None:
-    _until(lambda: socket.create_connection(("127.0.0.1", port), timeout=0.1).close() or True, timeout, f"port {port}")
-
-
 def _write_exec(path: Path, content: str) -> Path:
     path.write_text(content, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -170,14 +132,11 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[int, bytes | str | None]]:
     return snap
 
 
-def _descendant_pids(root_pid: int) -> list[int]:
-    out, stack = [], [root_pid]
-    while stack:
-        res = subprocess.run(["pgrep", "-P", str(stack.pop())], capture_output=True, text=True)
-        for tok in res.stdout.split():
-            out.append(int(tok))
-            stack.append(int(tok))
-    return out
+def _process_tree(pid: int) -> list[int]:
+    try:
+        return [pid, *(c.pid for c in psutil.Process(pid).children(recursive=True))]
+    except psutil.NoSuchProcess:
+        return [pid]
 
 
 class _Base(unittest.TestCase):
@@ -202,14 +161,13 @@ class _Base(unittest.TestCase):
 
         _write_exec(self.fakebin / "ssh", _FAKE_SSH)
         _write_exec(self.fakebin / "inhibit-exec", _FAKE_INHIBIT)
-        self.listener_script = _write_exec(self.root / "listen.py", _LISTENER_SCRIPT)
-        self.wol_script = _write_exec(self.root / "wol.py", _WOL_SCRIPT)
         self.port = _free_port()
         self.syncthing = _FixedSyncthing()
         self._tmp_before = set(glob.glob("/tmp/hermes-snap-*")) | set(glob.glob("/tmp/hermes_bg_*"))
 
-        self._saved_env = {k: v for k, v in os.environ.items() if k.startswith(("SLEEPWALK_", "FAKE_"))}
-        self._saved_env.update({k: os.environ.get(k) for k in ("PATH", "HERMES_HOME", "TERMINAL_ENV", "TERMINAL_CWD")})
+        env_patch = unittest.mock.patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         for k in list(os.environ):
             if k.startswith(("SLEEPWALK_", "FAKE_")):
                 del os.environ[k]
@@ -253,31 +211,24 @@ class _Base(unittest.TestCase):
         self.syncthing.server_close()
         if self.pid_file.is_file():
             for pid in map(int, self.pid_file.read_text().split()):
-                for p in (*_descendant_pids(pid), pid):
+                for p in _process_tree(pid):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(p, signal.SIGKILL)
         tmp_now = set(glob.glob("/tmp/hermes-snap-*")) | set(glob.glob("/tmp/hermes_bg_*"))
         for f in tmp_now - self._tmp_before:
             with contextlib.suppress(OSError):
                 os.unlink(f)
-        for k in list(os.environ):
-            if k.startswith(("SLEEPWALK_", "FAKE_")):
-                del os.environ[k]
-        for k, v in self._saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
         _rmtree(self.root)
 
-    def _set_wol(self, port: int | None = None, *, delay: float = 0, cmd: list[str] | None = None) -> int:
-        port = self.port if port is None else port
-        target = cmd or [sys.executable, str(self.listener_script), str(port)]
+    def _set_wol(self, port: int | None = None, *, delay: float = 0, cmd: list[str] | None = None) -> None:
+        """WoL = log the call, then after *delay* start *cmd* (default: anything listening on the SSH port)."""
+        port = port or self.port
+        target = shlex.join(cmd or [sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(port)])
         os.environ["SLEEPWALK_SSH_PORT"] = str(port)
-        os.environ["SLEEPWALK_WOL_COMMAND"] = shlex.join(
-            [sys.executable, str(self.wol_script), str(port), str(self.wol_log), str(self.pid_file), str(delay), *target]
+        os.environ["SLEEPWALK_WOL_COMMAND"] = (
+            f"echo wol >> {self.wol_log}; sleep {delay}; "
+            f"setsid {target} </dev/null >/dev/null 2>&1 & echo $! >> {self.pid_file}"
         )
-        return port
 
     def _wol_count(self) -> int:
         return len(self.wol_log.read_text().splitlines()) if self.wol_log.is_file() else 0
@@ -286,23 +237,26 @@ class _Base(unittest.TestCase):
         from tools.terminal_tool import _active_environments, _resolve_container_task_id
         return _active_environments[_resolve_container_task_id(task_id)]
 
+    def _create(self, cls: type, cwd: str | None = None):
+        env = self.provider.create_environment(cwd=str(self.desktop) if cwd is None else cwd, timeout=30)
+        self._extra_envs.append(env)
+        self.assertIsInstance(env, cls)
+        return env
+
     def _new_pi_env(self, *, fresh_port: bool = False, cwd: str | None = None) -> PiEnvironment:
         if fresh_port:
             self._set_wol(_free_port())
-        env = self.provider.create_environment(cwd=str(self.desktop) if cwd is None else cwd, timeout=30)
-        self._extra_envs.append(env)
-        self.assertIsInstance(env, PiEnvironment)
-        return env
+        return self._create(PiEnvironment, cwd)
 
-    def _open_port_desktop_env(self, cwd: str | None = None) -> tuple[DesktopEnvironment, socket.socket]:
-        srv = socket.socket()
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", self.port))
-        srv.listen(8)
-        desk = self.provider.create_environment(cwd=str(self.desktop) if cwd is None else cwd, timeout=30)
-        self._extra_envs.append(desk)
-        self.assertIsInstance(desk, DesktopEnvironment)
-        return desk, srv
+    def _open_port(self) -> socket.socket:
+        """The desktop is awake: its SSH port answers."""
+        srv = socket.create_server(("127.0.0.1", self.port), backlog=8)
+        self.addCleanup(srv.close)
+        return srv
+
+    def _assert_stayed_on_pi(self, env: PiEnvironment) -> None:
+        self.assertEqual(self._wol_count(), 0)
+        self.assertIsNone(env._desktop)
 
 
 class TestSleepwalk(_Base):
@@ -345,8 +299,7 @@ class TestSleepwalk(_Base):
 
         env = self._active_env(tid)
         self.assertIsInstance(env, PiEnvironment)
-        self.assertIsNone(env._desktop)
-        self.assertEqual(self._wol_count(), 0)
+        self._assert_stayed_on_pi(env)
         self.assertEqual(list(env._work_root.glob("cmd-*")), [])
         self.assertEqual(_snapshot_tree(self.mirror), before)
         self.assertEqual(self.syncthing.scans, [])
@@ -405,7 +358,6 @@ class TestSleepwalk(_Base):
     @unittest.skipIf(os.geteuid() == 0, "root can read a mode-000 upper file")
     def test_failed_commit_keeps_old_content_and_scans(self):
         # Review R3: the commit can't read the upper copy; the mirror file used to be deleted first.
-        os.environ["SLEEPWALK_ALLOWLIST"] = " ".join((*DEFAULT_ALLOWLIST, "touch"))
         env = self._new_pi_env()
         with self.assertRaisesRegex(EnvironmentConnectionError, "Committing Pi changes"):
             env.execute("echo new > new.txt; echo edited > hello.txt; chmod 000 hello.txt")
@@ -419,18 +371,16 @@ class TestSleepwalk(_Base):
         self.assertEqual((self.mirror / "ro" / "new").read_text(), "new\n")
         self.assertEqual(stat.S_IMODE((self.mirror / "ro").stat().st_mode), 0o500)
 
-    def test_awake_desktop_takes_over_pi_session(self):
-        env = self._new_pi_env()
-        self.assertIn("from-mirror", env.execute("cat sub/note.txt")["output"])
-        srv = socket.socket()
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", self.port))
-        srv.listen(8)
-        try:
-            self.assertIn("from-desktop", env.execute("cat sub/note.txt")["output"])
-        finally:
-            srv.close()
-        self.assertIsNotNone(env._desktop)
+    def test_awake_desktop_is_used_by_new_and_running_sessions(self):
+        pi = self._new_pi_env(cwd="/tmp")
+        self.assertEqual(pi.cwd, str(self.desktop))
+        self.assertIn("from-mirror", pi.execute("cat sub/note.txt")["output"])
+        self._open_port()
+        desk = self._create(DesktopEnvironment, cwd="/tmp")
+        self.assertEqual(desk.cwd, "/tmp")
+        for env in (pi, desk):
+            self.assertIn("from-desktop", env.execute("cat sub/note.txt", cwd=str(self.desktop))["output"])
+        self.assertIsNotNone(pi._desktop)
         self.assertEqual(self._wol_count(), 0)
 
     def test_file_tools_commit_to_mirror(self):
@@ -446,8 +396,7 @@ class TestSleepwalk(_Base):
         self.assertEqual((self.mirror / "created.txt").read_text(), "written-on-pi\n")
         self.assertEqual((self.mirror / "hello.txt").read_text(), "alpha\nBETA_PI\ngamma\n")
         self.assertFalse((self.desktop / "created.txt").exists())
-        self.assertEqual(self._wol_count(), 0)
-        self.assertIsNone(self._active_env(tid)._desktop)
+        self._assert_stayed_on_pi(self._active_env(tid))
         self.assertEqual(sorted(set(self.syncthing.scans)), ["created.txt", "hello.txt"])
 
     def test_real_backend_probe_does_not_wake(self):
@@ -458,8 +407,7 @@ class TestSleepwalk(_Base):
         self.assertEqual(res["returncode"], 0, res)
         self.assertIn("kernel=", res["output"])
         self.assertNotIn("unknown", res["output"])
-        self.assertEqual(self._wol_count(), 0)
-        self.assertIsNone(env._desktop)
+        self._assert_stayed_on_pi(env)
 
     def test_command_v_type_hash_missing_switches(self):
         env_ok = self._new_pi_env()
@@ -467,8 +415,7 @@ class TestSleepwalk(_Base):
         self.assertIn("stayed", stay["output"])
         read_res = env_ok.execute("command read -r a < hello.txt; echo got=$a")
         self.assertIn("got=alpha", read_res["output"])
-        self.assertEqual(self._wol_count(), 0)
-        self.assertIsNone(env_ok._desktop)
+        self._assert_stayed_on_pi(env_ok)
 
         # execute_code's exact python3 check switches and succeeds on the desktop.
         py_res = env_ok.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
@@ -496,8 +443,7 @@ class TestSleepwalk(_Base):
         env = self._new_pi_env()
         bad_cd = env.execute("echo hi", cwd=str(self.desktop / "no-such-dir"))
         self.assertEqual(bad_cd["returncode"], 126, bad_cd)
-        self.assertEqual(self._wol_count(), 0)
-        self.assertIsNone(env._desktop)
+        self._assert_stayed_on_pi(env)
 
         res = env.execute("./run.sh")
         self.assertEqual(res["returncode"], 0, res)
@@ -519,8 +465,7 @@ class TestSleepwalk(_Base):
             set_interrupt(False, main_tid)
         self.assertTrue(res.get("hermes_interrupted"), res)
         self.assertIn("file changes were discarded", res["output"])
-        self.assertEqual(self._wol_count(), 0)
-        self.assertIsNone(env._desktop)
+        self._assert_stayed_on_pi(env)
         self.assertFalse((self.mirror / "partial.txt").exists())
         self.assertEqual(list(env._work_root.glob("cmd-*")), [])
 
@@ -550,19 +495,6 @@ class TestSleepwalk(_Base):
         self.assertFalse((self.mirror / "ran.txt").exists())
         self.assertFalse((self.desktop / "ran.txt").exists())
 
-    def test_phase_pick_by_ssh_port(self):
-        pi = self._new_pi_env(cwd="/tmp")
-        self.assertEqual(pi.cwd, str(self.desktop))
-
-        desk, srv = self._open_port_desktop_env(cwd="/tmp")
-        try:
-            self.assertEqual(desk.cwd, "/tmp")
-            r = desk.execute("cat sub/note.txt", cwd=str(self.desktop))
-            self.assertIn("from-desktop", r["output"])
-            self.assertEqual(self._wol_count(), 0)
-        finally:
-            srv.close()
-
     def test_concurrent_switching_calls_switch_once(self):
         self._set_wol(delay=0.2)
         env = self._new_pi_env()
@@ -590,24 +522,23 @@ class TestSleepwalk(_Base):
         self.assertIn("hermes_bg_", self.inhibit_log.read_text())
 
     def test_command_exiting_255_runs_once_without_retry(self):
-        desk, srv = self._open_port_desktop_env()
-        try:
-            for idx, cmd in enumerate((
-                "echo r >> {f}; (exit 255)",
-                "echo r >> {f}; exit 255",
-                "set -e; echo r >> {f}; (exit 255)",
-                "echo r >> {f}; exec sh -c 'exit 255'",
-            )):
-                counter = self.desktop / f"count255_{idx}.txt"
-                res = desk.execute(cmd.format(f=counter))
-                self.assertEqual(res["returncode"], 255, (cmd, res))
-                self.assertEqual(counter.read_text().splitlines(), ["r"], cmd)
-                self.assertEqual(self._wol_count(), 0, cmd)
-        finally:
-            srv.close()
+        self._open_port()
+        desk = self._create(DesktopEnvironment)
+        for idx, cmd in enumerate((
+            "echo r >> {f}; (exit 255)",
+            "echo r >> {f}; exit 255",
+            "set -e; echo r >> {f}; (exit 255)",
+            "echo r >> {f}; exec sh -c 'exit 255'",
+        )):
+            counter = self.desktop / f"count255_{idx}.txt"
+            res = desk.execute(cmd.format(f=counter))
+            self.assertEqual(res["returncode"], 255, (cmd, res))
+            self.assertEqual(counter.read_text().splitlines(), ["r"], cmd)
+            self.assertEqual(self._wol_count(), 0, cmd)
 
     def test_desktop_exit_255_wakes_and_retries_once(self):
-        desk, srv = self._open_port_desktop_env()
+        srv = self._open_port()
+        desk = self._create(DesktopEnvironment)
         srv.close()  # simulate desktop going back to sleep
         fail_flag = self.root / "fail_once"
         fail_flag.write_text("1")
@@ -650,43 +581,33 @@ class TestSleepwalk(_Base):
             sshd_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        session_pids: list[int] = []
-        try:
-            _wait_port(self.port)
-            os.environ["SLEEPWALK_SSH_USER"] = getpass.getuser()
-            os.environ["SLEEPWALK_SSH_KEY"] = str(user_key)
-            os.environ["SLEEPWALK_INHIBIT_EXEC"] = str(self.fakebin / "inhibit-exec")
-            self._set_wol(cmd=sshd_cmd)
+        self.pid_file.write_text(f"{sshd_proc.pid}\n")  # tearDown kills these
+        _until(lambda: socket.create_connection(("127.0.0.1", self.port), timeout=0.1).close() or True, 5, "sshd")
+        os.environ["SLEEPWALK_SSH_KEY"] = str(user_key)
+        os.environ["SLEEPWALK_INHIBIT_EXEC"] = str(self.fakebin / "inhibit-exec")
+        self._set_wol(cmd=sshd_cmd)
 
-            desk = self.provider.create_environment(cwd=str(self.desktop), timeout=25)
-            self._extra_envs.append(desk)
-            self.assertIsInstance(desk, DesktopEnvironment)
-            r1 = desk.execute("echo before-sleep")
-            self.assertIn("before-sleep", r1["output"])
-            self.assertIn("ServerAliveInterval=5", ssh_args_log.read_text())
-            self.assertIn("ServerAliveCountMax=2", ssh_args_log.read_text())
+        desk = self._create(DesktopEnvironment)
+        self.assertIn("before-sleep", desk.execute("echo before-sleep")["output"])
+        self.assertIn("ServerAliveInterval=5", ssh_args_log.read_text())
+        self.assertIn("ServerAliveCountMax=2", ssh_args_log.read_text())
 
-            # Freeze the active sshd session (existing TCP goes silent) and stop the listener (port closed).
-            session_pids = _descendant_pids(sshd_proc.pid)
-            self.assertTrue(session_pids, "expected live sshd session child for ControlMaster")
-            for pid in session_pids:
-                os.kill(pid, signal.SIGSTOP)
-            sshd_proc.kill()
-            sshd_proc.wait(timeout=3)
+        # Freeze the active sshd session (existing TCP goes silent) and stop the listener (port closed).
+        session_pids = _process_tree(sshd_proc.pid)[1:]
+        self.assertTrue(session_pids, "expected live sshd session child for ControlMaster")
+        with self.pid_file.open("a") as f:
+            f.writelines(f"{pid}\n" for pid in session_pids)
+        for pid in session_pids:
+            os.kill(pid, signal.SIGSTOP)
+        sshd_proc.kill()
+        sshd_proc.wait(timeout=3)
 
-            t0 = time.monotonic()
-            r2 = desk.execute("echo after-wake", timeout=25)
-            self.assertEqual(r2["returncode"], 0, r2)
-            self.assertIn("after-wake", r2["output"])
-            self.assertEqual(self._wol_count(), 1)
-            self.assertLess(time.monotonic() - t0, 20.0)
-        finally:
-            for pid in session_pids:
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
-            with contextlib.suppress(Exception):
-                sshd_proc.kill()
-                sshd_proc.wait(timeout=3)
+        t0 = time.monotonic()
+        res = desk.execute("echo after-wake", timeout=25)
+        self.assertEqual(res["returncode"], 0, res)
+        self.assertIn("after-wake", res["output"])
+        self.assertEqual(self._wol_count(), 1)
+        self.assertLess(time.monotonic() - t0, 20.0)
 
 
 class _Syncthing:

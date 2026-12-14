@@ -83,8 +83,8 @@ is stale, or a job goes to the background.
 
 - **Container privileges (Pi):** root with `CAP_SYS_ADMIN` and an AppArmor profile that allows
   `mount` (overlay and bind) with targets under `/mnt/**` — hence `overlay_mount` (e.g.
-  `/mnt/sleepwalk/code`). The per-command bind mounts target a dir inside `work_dir` and
-  `mirror_dir` itself, so both must be under `/mnt` as well. Non-root also works where unprivileged user namespaces are allowed
+  `/mnt/sleepwalk/code`). Each command also bind-mounts `mirror_dir` onto itself (read-only), so it
+  must be under `/mnt` as well. Non-root also works where unprivileged user namespaces are allowed
   (then `--map-root-user` and the `userxattr` overlay option are used; that's how the tests run).
 - **Pi binaries:** util-linux `unshare` (busybox lacks `--kill-child`) and `mount`; `ripgrep`
   system-wide (only binaries in system directories are exposed, so without `rg` every first search
@@ -97,7 +97,7 @@ is stale, or a job goes to the background.
 - **Desktop:** put `inhibit-exec` on `PATH` (requires `uv`; depends on `jeepney`), or set
   `inhibit_exec` to its full path.
 - Configure via `plugins.entries.sleepwalk.settings` (see `sleepwalk/plugin.yaml`) or `SLEEPWALK_*`
-  env vars (env takes precedence): `mirror_dir`, `desktop_path`, `overlay_mount`, `work_dir`, `ssh_host` (`host` or
+  env vars (env takes precedence; `plugin.yaml` also supplies the defaults): `mirror_dir`, `desktop_path`, `overlay_mount`, `work_dir`, `ssh_host` (`host` or
   `user@host`; resolvable for TCP probes), `ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`,
   `ssh_wait_timeout` (90), `inhibit_exec` (`inhibit-exec`), `allowlist`, `syncthing_url`,
   `syncthing_api_key`, `syncthing_folder`, `desktop_device_id`, `sync_wait_timeout` (120).
@@ -123,11 +123,12 @@ scans propagate commits) for the barrier tests. Other tests use a tiny real HTTP
   - `ProcessRegistry.spawn_via_env` command shape (`nohup ... hermes_bg_`) to detect
     `background=true` — **most fragile** (a format change silently breaks immediate switching).
   - `SSHEnvironment._build_ssh_command` (inject `ServerAlive*` options and `inhibit-exec --`)
-  - `SSHEnvironment._run_ssh` (pre-command `true` health check in `DesktopEnvironment.execute`)
+  - `SSHEnvironment._run_ssh` (pre-command `true` health check)
+  - `BaseEnvironment._before_execute` (hook for that check and the sync barrier)
   - `SSHEnvironment._control_sockets` (unlink stale ControlMaster sockets when the check fails)
   - `tools.environments.base_output._popen_bash` (spawn `unshare` with Hermes' async stdin piping)
   - `BaseEnvironment._wait_for_process` (decide switch/commit and clean up overlay dirs; marked
-    "not overridden" in Hermes), `BaseEnvironment._cwd_marker` (tell the wrapper's failed `cd`
+    "not overridden" in Hermes; an exception raised there must propagate out of `execute()`), `BaseEnvironment._cwd_marker` (tell the wrapper's failed `cd`
     apart from a command's exit 126), the `execute()` `yield_handler` kwarg (dropped in Pi phase)
   - `BaseEnvironment._parse_cwd_marker` (map `pwd -P` cwds under `overlay_mount` back to
     `desktop_path`)
