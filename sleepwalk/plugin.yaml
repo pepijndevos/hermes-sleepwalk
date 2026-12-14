@@ -11,7 +11,11 @@ config_schema:
   desktop_path:
     type: str
     required: true
-    description: Real workspace path on the desktop (also the overlay mount point on the Pi)
+    description: Real workspace path on the desktop (on the Pi a symlink to overlay_mount, created by the plugin)
+  overlay_mount:
+    type: str
+    required: true
+    description: Pi-phase overlay mount point, under /mnt (e.g. /mnt/sleepwalk/code)
   ssh_host:
     type: str
     required: true

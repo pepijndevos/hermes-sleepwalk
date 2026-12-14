@@ -116,8 +116,10 @@ class _FixedSyncthing(ThreadingHTTPServer):
                 self.wfile.write(body)
 
             def do_GET(self):
-                status = urllib.parse.urlparse(self.path).path == "/rest/db/status"
-                self._reply({"needTotalItems": 0} if status else {"completion": 100, "needItems": 0, "needDeletes": 0})
+                self._reply({
+                    "/rest/db/status": {"needTotalItems": 0}, "/rest/system/status": {"myID": "PI"},
+                    "/rest/config/folders/code": {"devices": [{"deviceID": "PI"}, {"deviceID": "DESKTOP"}]},
+                }.get(urllib.parse.urlparse(self.path).path, {"completion": 100, "needItems": 0, "needDeletes": 0}))
 
             def do_POST(self):
                 self.server.scans += urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("sub", [])
@@ -190,7 +192,12 @@ class _Base(unittest.TestCase):
         (self.mirror / "hello.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
         (self.mirror / "sub").mkdir()
         (self.mirror / "sub" / "note.txt").write_text("from-mirror\n", encoding="utf-8")
-        shutil.copytree(self.mirror, self.desktop)
+        # desktop_path (self.desktop) is a symlink to overlay_mount, as the plugin makes it on the Pi. The
+        # fake desktop's files live at overlay_mount, like the desktop's reverse symlink; Pi commands mount
+        # their private overlay over it.
+        self.mnt = self.root / "mnt" / "sleepwalk" / "code"
+        shutil.copytree(self.mirror, self.mnt)
+        self.desktop.symlink_to(self.mnt)
         (self.desktop / "sub" / "note.txt").write_text("from-desktop\n", encoding="utf-8")
 
         _write_exec(self.fakebin / "ssh", _FAKE_SSH)
@@ -210,6 +217,7 @@ class _Base(unittest.TestCase):
             "PATH": f"{self.fakebin}:{os.environ.get('PATH', '')}", "HERMES_HOME": str(self.root / "hermes_home"),
             "TERMINAL_ENV": "sleepwalk", "TERMINAL_CWD": str(self.desktop),
             "SLEEPWALK_MIRROR_DIR": str(self.mirror), "SLEEPWALK_DESKTOP_PATH": str(self.desktop),
+            "SLEEPWALK_OVERLAY_MOUNT": str(self.mnt),
             "SLEEPWALK_WORK_DIR": str(self.root / "work"), "SLEEPWALK_SSH_HOST": "127.0.0.1",
             "SLEEPWALK_SSH_WAIT_TIMEOUT": "5", "SLEEPWALK_INHIBIT_EXEC": "inhibit-exec",
             "SLEEPWALK_SYNCTHING_URL": f"http://127.0.0.1:{self.syncthing.server_port}",
@@ -303,6 +311,23 @@ class TestSleepwalk(_Base):
         report = validate_plugin_dir(REPO_ROOT / "sleepwalk")
         self.assertTrue(report.ok, f"validation failed: {report.failures}")
 
+    def test_desktop_path_symlink_to_overlay_mount(self):
+        self.desktop.unlink()
+        _rmtree(self.root / "mnt")
+        env = self._new_pi_env()  # creates overlay_mount (with parents) and the symlink
+        self.assertEqual(os.readlink(self.desktop), str(self.mnt))
+        self.assertEqual(list(self.mnt.iterdir()), [])  # the overlay is private to each command
+        res = env.execute("pwd; cat sub/note.txt; readlink -f hello.txt; echo w > w.txt")
+        self.assertEqual(res["output"].split(), [str(self.desktop), "from-mirror", str(self.mnt / "hello.txt")])
+        self.assertEqual((self.mirror / "w.txt").read_text(), "w\n")
+        env.execute("cd sub")
+        self.assertEqual(env.cwd, str(self.desktop / "sub"))  # not the overlay_mount path `pwd -P` reports
+        self._new_pi_env()  # idempotent
+        self.desktop.unlink()
+        self.desktop.mkdir()
+        with self.assertRaisesRegex(EnvironmentConnectionError, "not a symlink to overlay_mount"):
+            self.provider.create_environment(cwd=str(self.desktop), timeout=30)
+
     def test_pi_phase_reads_mirror_without_wake(self):
         from tools.file_tools import read_file_tool, search_tool
         from tools.terminal_tool import terminal_tool
@@ -356,6 +381,57 @@ class TestSleepwalk(_Base):
             sorted(self.syncthing.scans),
             ["edit.txt", "f2d", "gone.txt", "link", "mode.sh", "newdir", "redo", "sub", "tree"],
         )
+
+    def test_mirror_is_read_only_inside_commands(self):
+        before = _snapshot_tree(self.mirror)
+        res = self._new_pi_env().execute(f"echo x > {self.mirror}/direct.txt; rm {self.mirror}/hello.txt; cat hello.txt")
+        self.assertEqual(res["output"].count("Read-only file system"), 2, res)
+        self.assertIn("alpha", res["output"])  # the overlay still reads the mirror
+        self.assertEqual(_snapshot_tree(self.mirror), before)
+        self.assertEqual((self._wol_count(), self.syncthing.scans), (0, []))
+
+    def test_concurrent_commits_of_same_new_dirs(self):
+        # Review R4b: without a commit lock one commit died with EEXIST in nearly every trial.
+        env = self._new_pi_env()
+        mk = lambda tag: " ".join(f"mkdir -p d{i} && echo {tag} > d{i}/{tag};" for i in range(40))
+        for _ in range(4):
+            subprocess.run(["bash", "-c", f"rm -rf {self.mirror}/d*"], check=True)
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                for f in [pool.submit(env.execute, mk(t)) for t in ("a", "b")]:
+                    self.assertEqual(f.result()["returncode"], 0)
+            self.assertEqual({p.name for p in self.mirror.glob("d*/*")}, {"a", "b"})
+            self.assertEqual(len(list(self.mirror.glob("d*/*"))), 80)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read a mode-000 upper file")
+    def test_failed_commit_keeps_old_content_and_scans(self):
+        # Review R3: the commit can't read the upper copy; the mirror file used to be deleted first.
+        os.environ["SLEEPWALK_ALLOWLIST"] = " ".join((*DEFAULT_ALLOWLIST, "touch"))
+        env = self._new_pi_env()
+        with self.assertRaisesRegex(EnvironmentConnectionError, "Committing Pi changes"):
+            env.execute("echo new > new.txt; echo edited > hello.txt; chmod 000 hello.txt")
+        self.assertEqual((self.mirror / "hello.txt").read_text(), "alpha\nbeta\ngamma\n")
+        self.assertEqual(sorted(p.name for p in self.mirror.iterdir()), ["hello.txt", "new.txt", "sub"])
+        self.assertEqual(sorted(self.syncthing.scans), ["hello.txt", "new.txt"])
+
+    def test_commit_into_read_only_dir(self):
+        (self.mirror / "ro").mkdir(mode=0o555)
+        self.assertEqual(self._new_pi_env().execute("echo new > ro/new && chmod 500 ro")["returncode"], 0)
+        self.assertEqual((self.mirror / "ro" / "new").read_text(), "new\n")
+        self.assertEqual(stat.S_IMODE((self.mirror / "ro").stat().st_mode), 0o500)
+
+    def test_awake_desktop_takes_over_pi_session(self):
+        env = self._new_pi_env()
+        self.assertIn("from-mirror", env.execute("cat sub/note.txt")["output"])
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", self.port))
+        srv.listen(8)
+        try:
+            self.assertIn("from-desktop", env.execute("cat sub/note.txt")["output"])
+        finally:
+            srv.close()
+        self.assertIsNotNone(env._desktop)
+        self.assertEqual(self._wol_count(), 0)
 
     def test_file_tools_commit_to_mirror(self):
         from tools.file_tools import patch_tool, write_file_tool
@@ -442,6 +518,7 @@ class TestSleepwalk(_Base):
             timer.cancel()
             set_interrupt(False, main_tid)
         self.assertTrue(res.get("hermes_interrupted"), res)
+        self.assertIn("file changes were discarded", res["output"])
         self.assertEqual(self._wol_count(), 0)
         self.assertIsNone(env._desktop)
         self.assertFalse((self.mirror / "partial.txt").exists())
@@ -672,10 +749,10 @@ class TestSyncthingBarriers(_Base):
 
     def setUp(self):
         super().setUp()
-        _rmtree(self.desktop)
-        self.desktop.mkdir()
+        _rmtree(self.mnt)
+        self.mnt.mkdir()
         self.folder = uuid.uuid4().hex[:10]
-        for st, path in ((self.pi, self.mirror), (self.desk, self.desktop)):
+        for st, path in ((self.pi, self.mirror), (self.desk, self.mnt)):
             st.api("/rest/config/folders", "POST", {
                 "id": self.folder, "path": str(path), "type": "sendreceive", "fsWatcherEnabled": False,
                 "rescanIntervalS": 3600, "devices": [{"deviceID": self.pi.id}, {"deviceID": self.desk.id}],
@@ -723,6 +800,16 @@ class TestSyncthingBarriers(_Base):
         self.assertIn("late-from-desktop", res["output"])
         self.assertGreater(self.pi.api("/rest/db/status", folder=self.folder)["needTotalItems"], 0)
         self.assertEqual(self._wol_count(), 1)
+
+    def test_desktop_device_id_must_be_a_shared_remote(self):
+        os.environ["SLEEPWALK_SYNC_WAIT_TIMEOUT"] = "3"
+        bogus = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA"
+        for dev, msg in ((self.pi.id, "own Syncthing ID"), (bogus, "not a device of")):
+            os.environ["SLEEPWALK_DESKTOP_DEVICE_ID"] = dev
+            env = self._new_pi_env(fresh_port=True)
+            with self.assertRaisesRegex(EnvironmentConnectionError, msg):
+                env.execute("no_such_tool_999; echo ran-on-desktop")
+        self.assertNotIn("ran-on-desktop", self.inhibit_log.read_text() if self.inhibit_log.is_file() else "")
 
     def test_desktop_that_cannot_catch_up_fails_loudly(self):
         os.environ["SLEEPWALK_SYNC_WAIT_TIMEOUT"] = "3"
