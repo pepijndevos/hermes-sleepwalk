@@ -17,7 +17,10 @@ is stale, or a job goes to the background.
      normal barrier, no WoL) so the Pi never edits the mirror under a live desktop.
    - **Stale check:** `GET /rest/db/status?folder=…`; if `needTotalItems > 0` the mirror is behind
      the desktop → switch (no local run). Syncthing unreachable or erroring counts as stale.
-   - **Run:** `unshare --mount --propagation private --pid --fork --kill-child` mounts a plain
+   - **Run:** `unshare --mount --propagation unchanged --pid --fork --kill-child` (as root; the
+     container's AppArmor profile refuses `private`, which remounts `/`, so the plugin instead
+     refuses to start if the mounts holding `overlay_mount`'s parent or `mirror_dir` are shared;
+     unprivileged runs use `--map-root-user --propagation private`) mounts a plain
      overlayfs (lower = `mirror_dir`, fresh upper/work dirs under the Pi work root,
      `redirect_dir=off,metacopy=off`) at `overlay_mount`, which `desktop_path` points to, then
      bind-remounts `mirror_dir` read-only inside the namespace: direct writes to the mirror fail

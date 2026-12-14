@@ -87,6 +87,18 @@ class _NeedsDesktop(Exception):
     """A Pi command missed a tool: its changes are discarded and it runs on the desktop instead."""
 
 
+def _shared_mount(path: str) -> bool:
+    """Whether the mount holding `path` propagates mounts to peers (mountinfo optional field)."""
+    best, shared = "", False
+    with open("/proc/self/mountinfo", encoding="utf-8") as f:
+        for line in f:
+            fields = line.split(" - ")[0].split()
+            point = fields[4].encode().decode("unicode_escape")
+            if Path(os.path.realpath(path)).is_relative_to(point) and len(point) >= len(best):
+                best, shared = point, any(x.startswith("shared:") for x in fields[6:])
+    return shared
+
+
 def _is_sys_path(path: str) -> bool:
     return any(Path(path).is_relative_to(d) for d in _SYS_DIRS)
 
@@ -364,12 +376,20 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
                     (bin_dir / name).symlink_to(target)
                     break
 
-        self._unshare = [shutil.which("unshare") or "unshare", "--mount", "--propagation", "private",
+        # As root, `--propagation private` remounts `/`, which an AppArmor profile limited to
+        # mounts under /mnt refuses. "unchanged" is just as private when the mounts we touch
+        # already are (true in a Docker container); refuse loudly otherwise.
+        self._unshare = [shutil.which("unshare") or "unshare", "--mount", "--propagation", "unchanged",
                          "--pid", "--fork", "--kill-child"]
         self._overlay_opts = "redirect_dir=off,metacopy=off"  # keep every change fully inside upper
         if os.geteuid() != 0:  # unprivileged: user namespace, user.* overlay xattrs
-            self._unshare.insert(1, "--map-root-user")
+            self._unshare[1:1] = ["--map-root-user"]
+            self._unshare[self._unshare.index("unchanged")] = "private"
             self._overlay_opts += ",userxattr"
+        else:
+            for p in (os.path.dirname(mnt), mirror):
+                if _shared_mount(p):
+                    raise EnvironmentConnectionError(f"{p} is on a shared mount; overlays would leak out")
         self._env = {
             "PATH": str(bin_dir), "HOME": home, "TMPDIR": self.get_temp_dir(),
             "LANG": os.environ.get("LANG", "C.UTF-8"), "BASH_ENV": str(env_sh),
