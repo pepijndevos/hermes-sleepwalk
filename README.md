@@ -24,12 +24,14 @@ is stale, or a job goes to the background.
      with `EROFS` (no switch; only the commit, outside the namespace, writes to it). The mount is private to the command, so
      neither the rest of the container nor Syncthing sees it; the pid namespace kills stray
      background jobs when the command exits. `PATH` is a directory of symlinks to the allowlisted
-     system binaries (so e.g. `make`/`gcc` never put aarch64 artefacts into the tree). Writes
-     outside `desktop_path` and `mirror_dir` simply happen in the container.
+     system binaries (so e.g. `make`/`gcc` never put aarch64 artefacts into the tree). `HOME` is
+     `pi_home`, a container-local dir outside the synced tree. Writes outside `desktop_path` and
+     `mirror_dir` (including `HOME`) simply happen in the container and are never rolled back.
    - **Needs the desktop** (exit 127; exit 126 except the wrapper's own failed `cd`;
-     `command_not_found_handle` or a missing-command `command -v`/`type`/`hash`, which also catches
-     masked misses like `foo || true`): the upper dir is discarded and the command runs once on the
-     desktop after the switch.
+     `command_not_found_handle` or a missing-command `command -v`/`type`/`hash`/`which`, which also
+     catches masked misses like `foo || true`; likewise `env`/`timeout`/`xargs` exiting 127 and
+     `find -exec`/`-execdir`/`-ok`/`-okdir` naming a program that isn't on `PATH`): the upper dir
+     is discarded and the command runs once on the desktop after the switch.
    - **Otherwise** (any other exit code, failing tests included) the upper dir is **committed**
      into `mirror_dir` under a commit lock (one commit at a time): whiteouts delete the lower
      path, opaque dirs replace the lower dir wholesale, files/symlinks/dirs are copied with mode and
@@ -39,8 +41,13 @@ is stale, or a job goes to the background.
      what changed: `POST /rest/db/scan?folder=…&sub=…` for each top-most changed path (no full
      rescan, no reliance on its watcher). A failed scan is reported in the output and retried
      before the next command and before any switch.
-   - Interrupted or timed-out Pi commands are rolled back (upper discarded) and do not switch;
-     the output gets a note that the command's file changes were discarded.
+   - Interrupted, timed-out or signal-killed (negative exit code, e.g. Hermes' hard timeout) Pi
+     commands are rolled back (upper discarded) and do not switch; the output gets a note that the
+     command's file changes were discarded.
+   - **Session moved on meanwhile:** a Pi command that finishes after the session switched to the
+     desktop (a parallel command needed it), or while the desktop's SSH port answers, is not
+     committed: its changes are discarded with a note to rerun it. The switch waits for an
+     in-flight commit and scans it first, so no commit ever lands under a live desktop.
    - Hermes `background=true` commands switch immediately; a Pi command is never handed to the
      background mid-run (it couldn't be committed).
 3. **Switch (under a lock, once):** flush pending scans, run `wol_command`, wait for the desktop's
@@ -76,6 +83,14 @@ is stale, or a job goes to the background.
 - **Freshness assumption:** the mirror is treated as current when the Pi's Syncthing needs nothing.
   That holds because the desktop only suspends after an idle timeout, long enough to announce its
   changes; edits the desktop never announced are invisible to the Pi.
+- **Missing-program detection is bash-side only.** Programs that an allowed program runs itself
+  and whose failure it reports as an ordinary error are not detected: git hooks needing
+  python/node, `git push` over ssh (no `ssh` on `PATH`), git's editor (`git commit` without `-m`),
+  and `#!/usr/bin/env X` scripts whose 127 is masked (`./x.js || true`). These end with their
+  normal error on the Pi and don't switch.
+- **The allowlist is accident-proofing, not a sandbox.** Absolute paths (`/usr/bin/python3`,
+  `env PATH=/usr/bin …`) run anything in the container, and the command is (userns-)root in its
+  own mount namespace, so it could also unmount or remount the read-only mirror.
 - **Hermes write guards** (`_stale_overwrite_blocker`) stat the Pi, where `desktop_path` is just an
   empty mount point, so they are a no-op for this backend.
 
@@ -92,20 +107,27 @@ is stale, or a job goes to the background.
 - **`work_dir`** (Pi work root for upper/work dirs and per-session temp files) must not be on
   overlayfs — a container's root filesystem usually is. Use e.g. a directory on the data disk
   outside the Syncthing folder (`/mnt/DATA/.sleepwalk`).
+- **`pi_home`** (default `dirname(desktop_path)`, e.g. `/home/pepijn`, so `~/code/...` paths stay
+  right) is `HOME` for Pi commands and is created if missing; it must not be inside the synced
+  tree (checked at start). Pi credentials live there and never in the mirror: `git config
+  --global` (`~/.gitconfig`), `gh auth` (`~/.config/gh`), `~/.git-credentials`. A container-local
+  dir is lost on container restart: to keep them, point `pi_home` at persistent storage (e.g.
+  under `/data` or `/config` in the Home Assistant app).
 - **Syncthing:** `mirror_dir` is a send-receive folder shared with the desktop. Keep permission
   syncing on (`ignorePerms: false`) or scripts lose their exec bit and cause 126 switches.
 - **Desktop:** put `inhibit-exec` on `PATH` (requires `uv`; depends on `jeepney`), or set
   `inhibit_exec` to its full path.
 - Configure via `plugins.entries.sleepwalk.settings` (see `sleepwalk/plugin.yaml`) or `SLEEPWALK_*`
   env vars (env takes precedence; `plugin.yaml` also supplies the defaults): `mirror_dir`, `desktop_path`, `overlay_mount`, `work_dir`, `ssh_host` (`host` or
-  `user@host`; resolvable for TCP probes), `ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`,
+  `user@host`; resolvable for TCP probes), `pi_home`, `ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`,
   `ssh_wait_timeout` (90), `inhibit_exec` (`inhibit-exec`), `allowlist`, `syncthing_url`,
   `syncthing_api_key`, `syncthing_folder`, `desktop_device_id`, `sync_wait_timeout` (120).
 - Default allowlist (see `DEFAULT_ALLOWLIST`): shell and process basics, coreutils/text tools, `rg`,
   `fd`, `tree`, `file`, `diff`/`patch`, `git`, `gh`, `jq`/`yq`/`tomlq`, `sqlite3`, checksums and
-  `tar`/`gzip`/`xz`/`zip`. `git`/`gh` use the Pi's own credentials. An entry `name=alt` exposes `name`,
+  `tar`/`gzip`/`xz`/`zip`. `git`/`gh` use the Pi's own credentials from `pi_home`. An entry `name=alt` exposes `name`,
   pointing at the binary `alt` when `name` itself isn't installed: the default `fd=fdfind` makes
-  Debian's `fdfind` available as `fd`.
+  Debian's `fdfind` available as `fd`. Names may only use `A-Za-z0-9._+[-` (not `.`/`..`);
+  an invalid entry fails environment creation with a clear error.
 
 ## Tests
 

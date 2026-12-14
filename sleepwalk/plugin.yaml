@@ -16,6 +16,10 @@ config_schema:
     type: str
     required: true
     description: Pi-phase overlay mount point, under /mnt (e.g. /mnt/sleepwalk/code)
+  pi_home:
+    type: str
+    default: ""
+    description: HOME for Pi commands (git/gh config and credentials), outside the synced tree; created if missing (default dirname(desktop_path))
   ssh_host:
     type: str
     required: true

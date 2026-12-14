@@ -288,6 +288,23 @@ class TestSleepwalk(_Base):
         self.assertEqual(Path(os.readlink(bin_dir / "no_such_999")).name, "cat")
         self.assertEqual(Path(os.readlink(bin_dir / "ls")).name, "ls")
         self.assertFalse((bin_dir / "no_such_997").is_symlink())
+        for bad in ("=x", "..=bash", "x=.", "a/b", "="):
+            os.environ["SLEEPWALK_ALLOWLIST"] = f"cat {bad}"
+            with self.assertRaisesRegex(EnvironmentConnectionError, "invalid allowlist entry"):
+                self.provider.create_environment(cwd=str(self.desktop), timeout=30)
+
+    def test_home_is_pi_local_outside_the_synced_tree(self):
+        before = _snapshot_tree(self.mirror)
+        res = self._new_pi_env().execute("echo HOME=$HOME; git config --global user.email pi@example.invalid")
+        self.assertIn(f"HOME={self.root}", res["output"])  # default: dirname(desktop_path)
+        self.assertIn("pi@example.invalid", (self.root / ".gitconfig").read_text())
+        self.assertEqual((_snapshot_tree(self.mirror), self.syncthing.scans), (before, []))
+        os.environ["SLEEPWALK_PI_HOME"] = str(self.root / "pihome" / "u")
+        self.assertIn(f"HOME={self.root}/pihome/u", self._new_pi_env().execute("echo HOME=$HOME")["output"])
+        for inside in (self.mirror / "h", self.desktop / "h"):
+            os.environ["SLEEPWALK_PI_HOME"] = str(inside)
+            with self.assertRaisesRegex(EnvironmentConnectionError, "inside the synced tree"):
+                self.provider.create_environment(cwd=str(self.desktop), timeout=30)
 
     def test_pi_phase_reads_mirror_without_wake(self):
         from tools.file_tools import read_file_tool, search_tool
@@ -417,7 +434,11 @@ class TestSleepwalk(_Base):
 
     def test_command_v_type_hash_missing_switches(self):
         env_ok = self._new_pi_env()
-        stay = env_ok.execute("command -v cat >/dev/null && type cat >/dev/null && hash cat && echo stayed")
+        stay = env_ok.execute(
+            "command -v cat >/dev/null && type cat >/dev/null && hash cat && which cat >/dev/null && env true && "
+            "timeout 5 true && echo hello.txt | xargs cat >/dev/null && find hello.txt -exec cat {} + -executable && "
+            "echo stayed"
+        )
         self.assertIn("stayed", stay["output"])
         read_res = env_ok.execute("command read -r a < hello.txt; echo got=$a")
         self.assertIn("got=alpha", read_res["output"])
@@ -433,6 +454,12 @@ class TestSleepwalk(_Base):
             "command -v no_such_git_999 || echo missing",
             "type python3 >/dev/null 2>&1 || echo missing",
             "hash python3 2>/dev/null || echo missing",
+            # Review N2: probes and programs that run a missing program without bash noticing.
+            "which node >/dev/null 2>&1 || echo missing",
+            "env node --version; echo rc=$?",
+            "timeout 5 node --version; echo rc=$?",
+            "echo x | xargs node; echo rc=$?",
+            "find . -maxdepth 0 -exec node {} \\;",
         ):
             before_wol = self._wol_count()
             env = self._new_pi_env(fresh_port=True)
@@ -473,6 +500,43 @@ class TestSleepwalk(_Base):
         self._assert_stayed_on_pi(env)
         self.assertFalse((self.mirror / "partial.txt").exists())
         self.assertEqual(list(env._work_root.glob("cmd-*")), [])
+
+        # Killed by a signal (Hermes' hard timeout): rc < 0 is rolled back too.
+        me = psutil.Process()
+        kill = lambda: [p.kill() for p in _until(lambda: [c for c in me.children() if c.name() == "unshare"], 5, "cmd")]
+        timer = threading.Timer(0.5, kill)
+        timer.start()
+        res = env.execute("echo partial > partial.txt && sleep 5")
+        timer.join()
+        self.assertLess(res["returncode"], 0, res)
+        self.assertIn("file changes were discarded", res["output"])
+        self.assertFalse((self.mirror / "partial.txt").exists())
+
+    def test_pi_command_running_at_switch_is_not_committed(self):
+        # Review N1: a commit after the switch would replace build/ with the Pi's version and delete a file
+        # Syncthing had meanwhile pulled from the (now live) desktop.
+        (self.mirror / "build").mkdir()
+        (self.mirror / "build" / "old.o").write_text("old\n")
+        env = self._new_pi_env()
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            fa = pool.submit(env.execute, "rm -rf build && mkdir build && sleep 2 && echo A > build/a.o")
+            time.sleep(0.5)
+            self.assertEqual(pool.submit(env.execute, "no_such_tool_999 || true").result()["returncode"], 0)
+            self.assertIsNotNone(env._desktop)
+            (self.mirror / "build" / "from-desktop.o").write_text("desktop work\n")
+            ra = fa.result()
+        self.assertIn("moved to the desktop while this ran", ra["output"])
+        self.assertEqual(sorted(os.listdir(self.mirror / "build")), ["from-desktop.o", "old.o"])
+        self.assertEqual(self.syncthing.scans, [])
+        # Same when the desktop wakes up by itself during the command.
+        env = self._new_pi_env(fresh_port=True)
+        srv = socket.socket()
+        self.addCleanup(srv.close)
+        srv.bind(("127.0.0.1", env._cfg["ssh_port"]))
+        threading.Timer(0.5, srv.listen).start()
+        res = env.execute("echo x > x.txt && sleep 1")
+        self.assertIn("moved to the desktop while this ran", res["output"])
+        self.assertFalse((self.mirror / "x.txt").exists())
 
     def test_missing_command_discards_pi_writes_and_runs_once_on_desktop(self):
         from tools.terminal_tool import terminal_tool

@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 from urllib.parse import quote
 
 import requests
@@ -45,6 +45,7 @@ DEFAULT_ALLOWLIST = tuple("""
 _SYS_DIRS = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/opt")
 _SYS_BIN_DIRS = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 _BG_RE = re.compile(r"\bnohup\b.*hermes_bg_")
+_NAME_RE = re.compile(r"[A-Za-z0-9._+\[-]+")
 _SCHEMA = yaml.safe_load(Path(__file__).with_name("plugin.yaml").read_text(encoding="utf-8"))["config_schema"]
 
 _BASH_ENV = """\
@@ -57,7 +58,21 @@ command_not_found_handle() {
 command() { builtin command "$@" && return; local rc=$?; [[ ${1-} == -*[vV]* ]] && _sw_cnf; return $rc; }
 type() { builtin type "$@" && return; local rc=$?; _sw_cnf; return $rc; }
 hash() { builtin hash "$@" && return; local rc=$?; _sw_cnf; return $rc; }
-export -f _sw_cnf command_not_found_handle command type hash
+which() { builtin command which "$@" && return; local rc=$?; _sw_cnf; return $rc; }
+# env/timeout/xargs exit 127 when the program they run is missing; find -exec only prints an error.
+_sw_127() { builtin command "$@" && return; local rc=$?; ((rc == 127)) && _sw_cnf; return $rc; }
+env() { _sw_127 env "$@"; }
+timeout() { _sw_127 timeout "$@"; }
+xargs() { _sw_127 xargs "$@"; }
+find() {
+  local a x=
+  for a; do
+    [[ $x && $a != */* ]] && ! builtin type -P -- "$a" >/dev/null && _sw_cnf
+    case $a in -exec|-execdir|-ok|-okdir) x=1 ;; *) x= ;; esac
+  done
+  builtin command find "$@"
+}
+export -f _sw_cnf command_not_found_handle command type hash which _sw_127 env timeout xargs find
 """
 # Runs as pid 1 of a fresh pid + private mount namespace: mount the overlay at overlay_mount, make the
 # mirror itself read-only (direct writes get EROFS; the overlay keeps its lower dir), then exec the
@@ -89,8 +104,9 @@ def _load_cfg(ctx: Any = None) -> dict[str, Any]:
         cfg[key] = int(val) if _SCHEMA[key]["type"] == "int" else str(val).strip()
     for key in ("mirror_dir", "work_dir", "ssh_key"):
         cfg[key] = os.path.expanduser(cfg[key])
-    for key in ("desktop_path", "overlay_mount"):
-        cfg[key] = cfg[key] and os.path.normpath(cfg[key])
+    for key in ("desktop_path", "overlay_mount", "pi_home"):
+        cfg[key] = cfg[key] and os.path.normpath(os.path.expanduser(cfg[key]))
+    cfg["pi_home"] = cfg["pi_home"] or os.path.dirname(cfg["desktop_path"])
     cfg["syncthing_url"] = cfg["syncthing_url"].rstrip("/")
     if "@" in cfg["ssh_host"] and not cfg["ssh_user"]:
         cfg["ssh_user"], cfg["ssh_host"] = cfg["ssh_host"].split("@", 1)
@@ -319,6 +335,13 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
                 f"desktop_path {desktop} exists and is not a symlink to overlay_mount {mnt}"
             )
 
+        # HOME (git/gh config and credentials) is container-local: never inside the synced tree.
+        home, mirror = cfg["pi_home"], cfg["mirror_dir"]
+        if any(Path(h).is_relative_to(t) for h in (home, os.path.realpath(home))
+               for t in (desktop, mnt, mirror, os.path.realpath(mirror))):
+            raise EnvironmentConnectionError(f"pi_home {home} is inside the synced tree")
+        os.makedirs(home, exist_ok=True)
+
         self._work_root = Path(tempfile.mkdtemp(prefix="sleepwalk-", dir=cfg["work_dir"] or None))
         cwd = os.path.normpath(os.path.join(desktop, "" if cwd == "~" else cwd or ""))
         super().__init__(cwd=cwd if Path(cwd).is_relative_to(desktop) else desktop, timeout=timeout, persist_env=False)
@@ -331,7 +354,9 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         search = ":".join(d for d in path_dirs if _is_sys_path(d))
         for entry in dict.fromkeys(cfg["allowlist"]):
             name, _, alt = entry.partition("=")
-            if "/" in entry or (bin_dir / name).is_symlink():
+            if not all(_NAME_RE.fullmatch(n) and n not in (".", "..") for n in (name, alt or name)):
+                raise EnvironmentConnectionError(f"invalid allowlist entry {entry!r}: expected name or name=alt")
+            if (bin_dir / name).is_symlink():
                 continue
             for cand in filter(None, (name, alt)):
                 target = shutil.which(cand, path=search)
@@ -346,7 +371,7 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
             self._unshare.insert(1, "--map-root-user")
             self._overlay_opts += ",userxattr"
         self._env = {
-            "PATH": str(bin_dir), "HOME": desktop, "TMPDIR": self.get_temp_dir(),
+            "PATH": str(bin_dir), "HOME": home, "TMPDIR": self.get_temp_dir(),
             "LANG": os.environ.get("LANG", "C.UTF-8"), "BASH_ENV": str(env_sh),
         }
 
@@ -372,33 +397,44 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
             res = super()._wait_for_process(proc, *args, **kwargs)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
-            if res.get("hermes_interrupted") or res.get("hermes_timed_out"):
+            rc = res["returncode"]
+            if res.get("hermes_interrupted") or res.get("hermes_timed_out") or rc < 0:  # rc < 0: killed
                 res["output"] += "\n[sleepwalk: command did not finish; its file changes were discarded]"
                 return res
-            rc = res["returncode"]
             # 126 without a cwd marker is the wrapper's own failed `cd`
             if (proc._sw_dir / "cnf").is_file() or rc == 127 or (rc == 126 and self._cwd_marker in res["output"]):
                 raise _NeedsDesktop
             changed: list[str] = []
-            try:
-                with self._commit_lock:
+            with self._commit_lock:  # _switch takes it too: no commit once the session is on the desktop
+                if self._desktop is not None or _ssh_up(self._cfg):
+                    res["output"] += ("\n[sleepwalk: the session moved to the desktop while this ran; "
+                                      "its file changes were discarded — rerun it]")
+                    return res
+                error = None
+                try:
                     _commit(str(proc._sw_dir / "u"), self._cfg["mirror_dir"], changed)
-            except OSError as e:
-                scan_error = self._scan(changed)
+                except OSError as e:
+                    error = e
+                finally:
+                    with self._lock:  # queued for the next scan, which a concurrent _switch flushes
+                        self._unscanned.update(os.path.relpath(p, self._cfg["mirror_dir"]) for p in changed)
+            if error:
+                scan_error = self._scan()
                 raise EnvironmentConnectionError(
-                    f"Committing Pi changes to {self._cfg['mirror_dir']} failed ({e}); the command ran, but only some "
-                    f"of its changes reached the mirror (each path is old or new){scan_error and '; ' + scan_error}"
-                ) from e
-            if changed and (scan_error := self._scan(changed)):
+                    f"Committing Pi changes to {self._cfg['mirror_dir']} failed ({error}); the command ran, but only "
+                    f"some of its changes reached the mirror (each path is old or new){scan_error and '; ' + scan_error}"
+                ) from error
+            if changed and (scan_error := self._scan()):
                 res["output"] += f"\n[sleepwalk: {scan_error}; retried before the next command]"
             return res
         finally:
+            with contextlib.suppress(Exception):
+                proc.stdout.close()  # the base closes it only on natural exit
             _rmtree(proc._sw_dir)
 
-    def _scan(self, changed: Iterable[str] = ()) -> str:
-        """Announce *changed* mirror paths, and any left over from a failed scan, to Syncthing; returns the error."""
+    def _scan(self) -> str:
+        """Announce committed mirror paths not yet scanned to Syncthing; returns the error."""
         with self._lock:
-            self._unscanned.update(os.path.relpath(p, self._cfg["mirror_dir"]) for p in changed)
             subs = sorted(self._unscanned)
             try:
                 for i in range(0, len(subs), 50):
@@ -420,7 +456,9 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         return f"mirror still needs {need} items" if need else ""
 
     def _switch(self) -> DesktopEnvironment:
-        with self._lock:
+        # Lock order: _commit_lock, then _lock. Waits for an in-flight commit (its paths are then scanned
+        # below); commits that finish later are discarded.
+        with self._commit_lock, self._lock:
             if self._desktop is None:
                 if scan_error := self._scan():
                     raise EnvironmentConnectionError(f"{scan_error}; not switching to a stale desktop")
