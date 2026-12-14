@@ -61,8 +61,7 @@ config_schema:
     description: Syncthing REST API base URL as seen from Hermes (e.g. http://127.0.0.1:8384)
   syncthing_api_key:
     type: str
-    required: true
-    description: Syncthing API key (X-API-Key)
+    description: Syncthing API key (X-API-Key); usually set as SLEEPWALK_SYNCTHING_API_KEY in .env
   syncthing_folder:
     type: str
     required: true

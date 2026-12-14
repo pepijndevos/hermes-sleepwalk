@@ -21,7 +21,6 @@ from typing import Any
 from urllib.parse import quote
 
 import requests
-import yaml
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 from tools.environments.base import BaseEnvironment, EnvironmentConnectionError
@@ -46,7 +45,12 @@ _SYS_DIRS = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/opt")
 _SYS_BIN_DIRS = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 _BG_RE = re.compile(r"\bnohup\b.*hermes_bg_")
 _NAME_RE = re.compile(r"[A-Za-z0-9._+\[-]+")
-_SCHEMA = yaml.safe_load(Path(__file__).with_name("plugin.yaml").read_text(encoding="utf-8"))["config_schema"]
+try:  # Hermes ships PyYAML in some installs and only ruamel.yaml in others
+    from yaml import safe_load as _yaml_load
+except ImportError:
+    from ruamel.yaml import YAML
+    _yaml_load = YAML(typ="safe").load
+_SCHEMA = _yaml_load(Path(__file__).with_name("plugin.yaml").read_text(encoding="utf-8"))["config_schema"]
 
 _BASH_ENV = """\
 _sw_cnf() { printf '1\\n' >> "$_SW_CNF" 2>/dev/null || true; }
@@ -525,7 +529,7 @@ class SleepwalkProvider(TerminalEnvironmentProvider):
         return bool(
             shutil.which("unshare") and shutil.which("mount") and os.path.isdir(c["mirror_dir"])
             and os.path.isabs(c["desktop_path"]) and os.path.isabs(c["overlay_mount"])
-            and all(c[k] for k in ("ssh_host", "syncthing_url", "syncthing_folder", "desktop_device_id"))
+            and all(c[k] for k in ("ssh_host", "syncthing_url", "syncthing_api_key", "syncthing_folder", "desktop_device_id"))
         )
 
     def create_environment(self, *, cwd: str, timeout: int, task_id: str = "default", **kwargs: Any):
