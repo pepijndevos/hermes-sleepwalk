@@ -30,10 +30,18 @@ from tools.environments.ssh import SSHEnvironment
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ALLOWLIST = tuple(
-    "bash sh cat ls rg find sort awk grep tr xargs mktemp mv wc head tail "
-    "sed cut base64 sha256sum stat chmod mkdir rm readlink dirname uname".split()
-)
+# "name=alt" exposes *name*, falling back to the binary *alt* when *name* isn't installed.
+DEFAULT_ALLOWLIST = tuple("""
+    bash sh env printenv true false test [ expr which sleep timeout date uname nproc
+    cat ls find rg fdfind fd=fdfind tree file stat du readlink realpath basename dirname
+    grep sed awk tr cut sort uniq comm join paste nl rev tac fold fmt expand unexpand numfmt iconv
+    head tail wc od strings xargs tee sponge
+    mkdir rmdir mktemp touch cp mv ln rm chmod truncate split csplit
+    diff diff3 sdiff cmp patch git gh
+    jq yq tomlq sqlite3
+    base64 md5sum sha1sum sha256sum sha512sum b2sum cksum
+    tar gzip gunzip zcat xz unxz zip unzip
+""".split())
 _SYS_DIRS = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/opt")
 _SYS_BIN_DIRS = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 _BG_RE = re.compile(r"\bnohup\b.*hermes_bg_")
@@ -279,11 +287,12 @@ class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
             except subprocess.TimeoutExpired:
                 dead = True
             if dead:
+                self._synced = False  # a failed barrier is retried before every later command
                 for sock in self._control_sockets():
                     with contextlib.suppress(OSError):
                         sock.unlink()
                 _ensure_awake(self._cfg)
-            if dead or not self._synced:
+            if not self._synced:
                 _wait_desktop_synced(self._cfg)
                 self._synced = True
 
@@ -320,10 +329,15 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         env_sh.write_text(_BASH_ENV, encoding="utf-8")
         path_dirs = [*os.environ.get("PATH", "").split(":"), *_SYS_BIN_DIRS]
         search = ":".join(d for d in path_dirs if _is_sys_path(d))
-        for name in dict.fromkeys(cfg["allowlist"]):
-            target = None if "/" in name else shutil.which(name, path=search)
-            if target and _is_sys_path(os.path.realpath(target)):
-                (bin_dir / name).symlink_to(target)
+        for entry in dict.fromkeys(cfg["allowlist"]):
+            name, _, alt = entry.partition("=")
+            if "/" in entry or (bin_dir / name).is_symlink():
+                continue
+            for cand in filter(None, (name, alt)):
+                target = shutil.which(cand, path=search)
+                if target and _is_sys_path(os.path.realpath(target)):
+                    (bin_dir / name).symlink_to(target)
+                    break
 
         self._unshare = [shutil.which("unshare") or "unshare", "--mount", "--propagation", "private",
                          "--pid", "--fork", "--kill-child"]

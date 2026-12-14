@@ -51,7 +51,7 @@ is stale, or a job goes to the background.
    jobs included). Before each command (under a lock) a cheap `true` runs over SSH; on exit 255 or
    timeout, stale ControlMaster sockets are unlinked and, if the SSH port is closed, WoL runs. The
    command itself runs once and is never re-run.
-   - **Pi→desktop barrier:** before the first desktop command and after any reconnect, wait until
+   - **Pi→desktop barrier:** before the first desktop command, after any reconnect and after a failed barrier, wait until
      `GET /rest/db/completion?folder=…&device=<desktop_device_id>` reports `completion == 100` and
      nothing needed. `desktop_device_id` is checked first: it must not be the Pi Syncthing's own
      ID (`/rest/system/status` `myID`, whose completion is always 100) and must be in the folder's
@@ -101,8 +101,11 @@ is stale, or a job goes to the background.
   `user@host`; resolvable for TCP probes), `ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`,
   `ssh_wait_timeout` (90), `inhibit_exec` (`inhibit-exec`), `allowlist`, `syncthing_url`,
   `syncthing_api_key`, `syncthing_folder`, `desktop_device_id`, `sync_wait_timeout` (120).
-- Default allowlist:
-  `bash sh cat ls rg find sort awk grep tr xargs mktemp mv wc head tail sed cut base64 sha256sum stat chmod mkdir rm readlink dirname uname`.
+- Default allowlist (see `DEFAULT_ALLOWLIST`): shell and process basics, coreutils/text tools, `rg`,
+  `fd`, `tree`, `file`, `diff`/`patch`, `git`, `gh`, `jq`/`yq`/`tomlq`, `sqlite3`, checksums and
+  `tar`/`gzip`/`xz`/`zip`. `git`/`gh` use the Pi's own credentials. An entry `name=alt` exposes `name`,
+  pointing at the binary `alt` when `name` itself isn't installed: the default `fd=fdfind` makes
+  Debian's `fdfind` available as `fd`.
 
 ## Tests
 

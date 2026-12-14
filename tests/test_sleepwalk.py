@@ -282,6 +282,13 @@ class TestSleepwalk(_Base):
         with self.assertRaisesRegex(EnvironmentConnectionError, "not a symlink to overlay_mount"):
             self.provider.create_environment(cwd=str(self.desktop), timeout=30)
 
+    def test_allowlist_alias_falls_back_to_alternative(self):
+        os.environ["SLEEPWALK_ALLOWLIST"] = " ".join((*DEFAULT_ALLOWLIST, "no_such_999=cat", "ls=cat", "no_such_997=no_such_998"))
+        bin_dir = self._new_pi_env()._work_root / "bin"
+        self.assertEqual(Path(os.readlink(bin_dir / "no_such_999")).name, "cat")
+        self.assertEqual(Path(os.readlink(bin_dir / "ls")).name, "ls")
+        self.assertFalse((bin_dir / "no_such_997").is_symlink())
+
     def test_pi_phase_reads_mirror_without_wake(self):
         from tools.file_tools import read_file_tool, search_tool
         from tools.terminal_tool import terminal_tool
@@ -308,7 +315,6 @@ class TestSleepwalk(_Base):
 
     def test_commit_matches_direct_run_and_scans_topmost_paths(self):
         # Real overlay: whiteouts (files, trees), opaque dirs, file->dir, symlinks, modes, mtimes.
-        os.environ["SLEEPWALK_ALLOWLIST"] = " ".join((*DEFAULT_ALLOWLIST, "ln", "touch"))
         for name in ("keep.txt", "edit.txt", "gone.txt", "mode.sh", "f2d"):
             (self.mirror / name).write_text(f"{name}\n", encoding="utf-8")
         for d in ("tree/a", "redo"):
@@ -453,7 +459,6 @@ class TestSleepwalk(_Base):
     def test_interrupted_pi_command_rolls_back_without_switch(self):
         from tools.interrupt import set_interrupt
 
-        os.environ["SLEEPWALK_ALLOWLIST"] = " ".join((*DEFAULT_ALLOWLIST, "sleep"))
         env = self._new_pi_env()
         main_tid = threading.current_thread().ident
         timer = threading.Timer(0.5, set_interrupt, args=(True, main_tid))
@@ -547,6 +552,23 @@ class TestSleepwalk(_Base):
         self.assertEqual(res["returncode"], 0, res)
         self.assertIn("back-awake", res["output"])
         self.assertEqual(self._wol_count(), 1)
+
+    def test_failed_barrier_after_reconnect_is_retried(self):
+        self._open_port()
+        desk = self._create(DesktopEnvironment)
+        self.assertEqual(desk.execute("true")["returncode"], 0)  # barrier passed once
+        good_url, ran = desk._cfg["syncthing_url"], self.root / "ran"
+        desk._cfg.update(syncthing_url=f"http://127.0.0.1:{_free_port()}", sync_wait_timeout=1)
+        fail_flag = self.root / "fail_once"
+        fail_flag.write_text("1")
+        os.environ["FAKE_SSH_FAIL_ONCE"] = str(fail_flag)  # the next probe finds the connection dead
+        for _ in range(2):  # the reconnect's barrier fails, then the next command must retry it
+            with self.assertRaisesRegex(EnvironmentConnectionError, "stale desktop"):
+                desk.execute(f"echo x >> {ran}")
+        self.assertFalse(ran.exists())
+        desk._cfg["syncthing_url"] = good_url
+        self.assertEqual(desk.execute(f"echo x >> {ran}")["returncode"], 0)
+        self.assertTrue(ran.exists())
 
     def test_real_sshd_keepalive_detects_sleep_and_rewakes(self):
         # Real unprivileged sshd + real ssh ControlMaster; SIGSTOP of the session simulates sleep.
