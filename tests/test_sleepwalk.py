@@ -736,8 +736,12 @@ class TestSleepwalk(_Base):
             created.append(d)  # D1 predates the patch; only successors are recorded
 
         def rec_exec(d, *a, **k):
-            if a and a[0] == "echo b":
-                b_on_desktop.set()  # b committed to D1: PiEnvironment already picked it as the desktop
+            if a and a[0] == "echo b" and d not in created:
+                # b entered execute on D1 itself — created holds only successors, so a desktop in
+                # it is a successor. On a successor the event stays unset and the 30 s wait below
+                # fails loudly: the stale-detach-vs-live-successor shape would otherwise go
+                # unobserved while the socket assertion still passed.
+                b_on_desktop.set()
             res = orig_exec(d, *a, **k)
             ran_on.append(d)  # only completed runs; a raised _DesktopAsleep never gets here
             return res

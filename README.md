@@ -319,6 +319,8 @@ scans propagate commits) for the barrier tests. Other tests use a tiny real HTTP
   - `SSHEnvironment._run_ssh` (pre-command `true` health check)
   - `BaseEnvironment._before_execute` (hook for that check and the sync barrier)
   - `SSHEnvironment._control_sockets` (unlink stale ControlMaster sockets when the check fails)
+  - `SSHEnvironment.__init__(probe_only=…)` — what gives a detachable desktop its own ControlPath,
+    so a stale `cleanup()` (explicit or from `__del__`) can never close a successor's master
   - `tools.environments.base_output._popen_bash` (spawn `unshare` with Hermes' async stdin piping)
   - `BaseEnvironment._wait_for_process` (decide switch/commit and clean up overlay dirs; marked
     "not overridden" in Hermes; an exception raised there must propagate out of `execute()`), `BaseEnvironment._cwd_marker` (tell the wrapper's failed `cd`

@@ -320,15 +320,21 @@ class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
         # probe_only gives this instance its own ControlPath (upstream's probe mechanism), so its
         # cleanup() — explicit, or from __del__ once the session has moved on — can only ever close
         # its own sockets, never the master a successor desktop shares at the deterministic
-        # user@host:port path. The other probe_only effects are moot or benign here: sync_files is
-        # already off, and without init_session() commands run under `bash -l` (upstream's own
-        # snapshot-less fallback). A standalone desktop keeps the shared path: it is never detached
-        # mid-session, so its cleanup at session end is the intended master release.
+        # user@host:port path; the socket path is set before _establish_connection() runs, so that
+        # effect is unaffected by the snapshot restored below. The other probe_only effects are
+        # moot: sync_files is already off, and the early return also skips init_session() — so a
+        # detachable desktop's snapshot is restored explicitly right after construction (one extra
+        # SSH round-trip on the switch, as before probe_only), keeping shell parity with a
+        # standalone desktop, whose commands source the snapshot instead of running under
+        # `bash -l -c` per command. A standalone desktop keeps the shared path: it is never
+        # detached mid-session, so its cleanup at session end is the intended master release.
         super().__init__(
             host=cfg["ssh_host"], user=cfg["ssh_user"], cwd=cwd, timeout=timeout,
             port=cfg["ssh_port"], key_path=cfg["ssh_key"], sync_files=False, persistent=False,
             probe_only=fall_back,
         )
+        if fall_back:
+            self.init_session()
 
     def _build_ssh_command(self, extra_args=None, send_env=()):
         keepalive = ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
