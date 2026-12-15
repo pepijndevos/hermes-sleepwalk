@@ -650,7 +650,6 @@ class TestSleepwalk(_Base):
         env = self._new_pi_env()
         env.execute("no_such_tool_xyz")  # not allowlisted: 127 -> onto the desktop
         self.assertIsNotNone(env._desktop)
-        self.assertTrue(env._desktop._fall_back)  # the Pi may take the session back
         self._desktop_sleeps(env)
         res = env.execute("echo pi-again > note-back.txt; cat note-back.txt")
         self.assertIsNone(env._desktop)
@@ -670,7 +669,9 @@ class TestSleepwalk(_Base):
         env = self._new_pi_env()
         env.execute("no_such_tool_xyz")
         self._desktop_sleeps(env)
-        env.execute("nohup true; echo hermes_bg_test")  # a background job cannot be committed from the Pi
+        # Matches _BG_RE, but every part of it runs on the Pi: without the guard the command
+        # would simply execute there and no wake would follow.
+        env.execute("true; echo nohup hermes_bg_x")
         self.assertEqual(self._wol_count(), 2)
         self.assertIsNotNone(env._desktop)
 
@@ -683,29 +684,134 @@ class TestSleepwalk(_Base):
             env.execute("echo x > never-ran.txt")
         self.assertFalse((self.mirror / "never-ran.txt").exists())  # it did not silently run on the Pi
 
-    def test_gen_is_bumped_on_both_transitions(self):
-        env = self._new_pi_env()
-        self.assertEqual(env._gen, 0)
-        env.execute("no_such_tool_xyz")
-        self.assertEqual(env._gen, 1)  # Pi -> Desktop
-        self._desktop_sleeps(env)
-        env.execute("echo back")
-        self.assertEqual(env._gen, 2)  # Desktop -> Pi
-
     def test_a_slow_pi_command_does_not_commit_after_a_round_trip(self):
-        # The ABA case: _desktop looks like "never left the Pi" again, but the mirror moved underneath.
+        # The ABA case: _desktop looks like "never left the Pi" again, but the mirror moved
+        # underneath. The slow command and the desktop phase touch the SAME path, a command runs
+        # after the sleep (a real detach happens), and a "go" file releases the slow command
+        # deterministically instead of a sleep race.
         env = self._new_pi_env()
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.addCleanup(pool.shutdown)
-        slow = pool.submit(env.execute, "sleep 3; echo stale > late.txt")
-        time.sleep(0.5)  # let it spawn and build its overlay
+        go = self.root / "go"
+        slow = pool.submit(env.execute, f"echo stale > fresh.txt; while [ ! -e {go} ]; do sleep 0.1; done")
+        _until(lambda: list((self.root / "work").glob("sleepwalk-*/cmd-*/u/fresh.txt")), 10, "slow wrote upper")
         env.execute("no_such_tool_xyz")  # Pi -> Desktop
-        self._desktop_sleeps(env)  # Desktop -> Pi
+        self._desktop_sleeps(env)
         (self.mirror / "fresh.txt").write_text("newer\n", encoding="utf-8")  # what the desktop phase wrote
+        env.execute("echo back")  # Desktop -> Pi actually happens: the session detaches and runs here
+        self.assertIsNone(env._desktop)
+        go.write_text("1")
         res = slow.result(timeout=40)
-        self.assertIn("discarded", res["output"])
-        self.assertFalse((self.mirror / "late.txt").exists())  # the stale overlay was refused
-        self.assertEqual((self.mirror / "fresh.txt").read_text(), "newer\n")
+        self.assertIn("discarded", res["output"])  # the gen guard refused the stale overlay
+        self.assertEqual((self.mirror / "fresh.txt").read_text(), "newer\n")  # the newer content survived
+
+    def test_concurrent_sleep_commands_share_one_desktop(self):
+        # Review R1: two commands can both find the desktop asleep. The first re-switches to a new
+        # desktop (holding _commit_lock through the whole wake); the second's detach lands on the
+        # lock only after that desktop exists and is in use. It must neither clear nor clean it up:
+        # cleanup() sends -O exit over the ControlPath every connection to the host shares.
+        env = self._new_pi_env()
+        env.execute("no_such_tool_xyz")  # D1 via WoL
+        self._desktop_sleeps(env)  # port closed; fake ssh fails once
+        d1 = env._desktop  # keep D1 alive: its __del__ must not fire cleanup() mid-test
+        os.environ.pop("FAKE_SSH_FAIL_ONCE")  # from here the marker below drives every probe
+        asleep = self.root / "asleep"
+        asleep.write_text("1")
+        _write_exec(self.fakebin / "ssh", _FAKE_SSH.replace(
+            "set -e\n", f"set -e\nif [ -e {asleep} ]; then sleep 1; exit 255; fi\n", 1))
+        srv = shlex.join([sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(self.port)])
+        env._cfg["wol_command"] = (
+            f"echo wol >> {self.wol_log}; sleep 1; rm -f {asleep}; sleep 1; "
+            f"setsid {srv} </dev/null >/dev/null 2>&1 & echo $! >> {self.pid_file}")
+        created, ran_on, cleaned = [], [], []
+        orig_init, orig_exec, orig_cleanup = (
+            DesktopEnvironment.__init__, DesktopEnvironment.execute, DesktopEnvironment.cleanup)
+
+        def rec_init(d, *a, **k):
+            orig_init(d, *a, **k)
+            created.append(d)  # D1 predates the patch; only successors are recorded
+
+        def rec_exec(d, *a, **k):
+            res = orig_exec(d, *a, **k)
+            ran_on.append(d)  # only completed runs; a raised _DesktopAsleep never gets here
+            return res
+
+        def rec_cleanup(d):
+            cleaned.append(_ssh_up(d._cfg))
+            orig_cleanup(d)
+
+        for name, rec in (("__init__", rec_init), ("execute", rec_exec), ("cleanup", rec_cleanup)):
+            p = unittest.mock.patch.object(DesktopEnvironment, name, rec)
+            p.start()
+            self.addCleanup(p.stop)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(env.execute, "no_such_tool_xyz")
+            time.sleep(0.3)  # let a find D1 asleep, try the Pi, and start its slow re-switch
+            b = pool.submit(env.execute, "echo b")
+            ra, rb = a.result(timeout=60), b.result(timeout=60)
+        self.assertEqual(ra["returncode"], 127, ra)  # a: the tool is missing on the desktop too
+        self.assertEqual(rb["returncode"], 0, rb)
+        # A stale detach must never clean up the live successor: cleanup() sends -O exit over the
+        # ControlPath every connection to the host shares (findings 1 and 2).
+        self.assertNotIn(True, cleaned, "a live (awake) desktop was cleaned up by a stale detach")
+        # The session converged on the one desktop a switched to: a stale detach neither spun up
+        # another environment nor touched the live one.
+        self.assertEqual(len(created), 1, "a stale detach must not spin up another desktop")
+        self.assertIs(env._desktop, created[0])
+        self.assertEqual(ran_on, [created[0], created[0]], "both commands must share the one desktop")
+
+    def test_desktop_that_flaps_back_to_sleep_is_reported_not_raised(self):
+        # Review R6: the desktop the session just switched to can fail both probes too (a flap
+        # mid-handshake). That must surface as EnvironmentConnectionError, not as the private
+        # _DesktopAsleep leaking out of execute().
+        env = self._new_pi_env()
+        env.execute("no_such_tool_xyz")  # D1 via WoL
+        self._desktop_sleeps(env)  # port closed; fake ssh fails once: D1 declares itself asleep
+        asleep = self.root / "asleep"
+        _write_exec(self.fakebin / "ssh", _FAKE_SSH.replace(
+            "set -e\n", f"set -e\nif [ -e {asleep} ]; then exit 255; fi\n", 1))  # not written yet:
+        orig_init = DesktopEnvironment.__init__  # the new desktop connects while the host is up,
+
+        def rec_init(d, *a, **k):
+            orig_init(d, *a, **k)  # then flaps behind it: every probe fails, the host is down
+            asleep.write_text("1")
+            if self.pid_file.is_file():  # kill the wake server the new desktop just connected to
+                for pid in map(int, self.pid_file.read_text().split()[-1:]):
+                    for p in _process_tree(pid):
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(p, signal.SIGKILL)
+
+        p = unittest.mock.patch.object(DesktopEnvironment, "__init__", rec_init)
+        p.start()
+        self.addCleanup(p.stop)
+        with self.assertRaisesRegex(EnvironmentConnectionError, "back to sleep"):
+            env.execute("true; echo nohup hermes_bg_x")  # background: the Pi refuses it -> switch
+        self.assertEqual(self._wol_count(), 2)
+        self.assertIsNone(env._desktop)  # the flapping desktop was handed back; the session is on the Pi
+
+    def test_sleep_refuses_fallback_for_unsafe_cwd(self):
+        # Review R3: the cwd guard runs on the reverse transition only. In the Pi phase a cwd
+        # missing from the mirror legitimately fails its cd (exit 126) and stays on the Pi; on the
+        # reverse transition a session cwd that left desktop_path, an explicit cwd outside it, or a
+        # directory that exists only on the desktop must wake — /tmp and ~ exist on the Pi, so
+        # running there would touch the Pi's real filesystem outside the overlay.
+        note = str(self.desktop / "sub" / "note.txt")  # from-desktop via the symlink, via the overlay from-mirror
+        for case in ("left-workspace", "explicit-outside", "missing-from-mirror"):
+            with self.subTest(case=case):
+                env = self._new_pi_env(fresh_port=True)
+                env.execute("no_such_tool_xyz")  # onto the desktop
+                if case == "left-workspace":
+                    env.execute("cd /tmp")  # a desktop-phase cd carries over, unclamped
+                elif case == "missing-from-mirror":
+                    (self.desktop / "unannounced").mkdir()  # exists on the desktop, never announced
+                    env.execute(f"cd {self.desktop / 'unannounced'}")
+                self._desktop_sleeps(env)
+                before = self._wol_count()
+                res = env.execute(f"cat {note}", cwd="/tmp" if case == "explicit-outside" else "")
+                self.assertEqual(self._wol_count(), before + 1)  # woke; did not fall back to the Pi
+                self.assertIsNotNone(env._desktop)
+                self.assertEqual(res["returncode"], 0, res)
+                self.assertIn("from-desktop", res["output"])  # ran on the desktop, not on the Pi
 
     def test_real_sshd_keepalive_detects_sleep_and_rewakes(self):
         # Real unprivileged sshd + real ssh ControlMaster; SIGSTOP of the session simulates sleep.

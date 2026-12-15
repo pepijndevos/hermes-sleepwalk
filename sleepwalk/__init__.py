@@ -92,7 +92,15 @@ class _NeedsDesktop(Exception):
 
 
 class _DesktopAsleep(Exception):
-    """The desktop slept mid-session; the PiEnvironment owning it may take the command back."""
+    """The desktop slept mid-session; the PiEnvironment owning it may take the command back.
+
+    Carries the desktop that raised it: by the time the catch runs, another command may have
+    switched to a new desktop, and only the desktop that actually slept may be detached.
+    """
+
+    def __init__(self, desktop: "DesktopEnvironment") -> None:
+        super().__init__(desktop)
+        self.desktop = desktop
 
 
 def _shared_mount(path: str) -> bool:
@@ -333,7 +341,7 @@ class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
                 # Both probes must agree before calling it asleep: the SSH one above and a fresh TCP
                 # one, so a transient blip does not hand the session back to a desktop that is awake.
                 if self._fall_back and not _ssh_up(self._cfg):
-                    raise _DesktopAsleep
+                    raise _DesktopAsleep(self)
                 _ensure_awake(self._cfg)
             if not self._synced:
                 _wait_desktop_synced(self._cfg)
@@ -346,9 +354,11 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
     Phase state lives in two places and nowhere else: ``_desktop`` (None = on the Pi, set = on the
     desktop) and ``_gen``, bumped on every transition. The legal transitions are Pi -> Desktop
     (``_switch``, waking via WoL) and Desktop -> Pi (``_detach_desktop``, once the desktop is found
-    asleep and the command can run here). ``_gen`` is not redundant with ``_desktop``: that cannot
-    tell "never left the Pi" from "left and came back", and a command spawned before a transition
-    must not commit its overlay afterwards, or it overwrites what the other phase wrote.
+    asleep and the command can run here). Detach is identity-checked: a command that found the
+    desktop asleep never clears a successor another command already switched to. ``_gen`` is not
+    redundant with ``_desktop``: that cannot tell "never left the Pi" from "left and came back",
+    and a command spawned before a transition must not commit its overlay afterwards, or it
+    overwrites what the other phase wrote.
     """
 
     cleanup_stops_processes = False
@@ -434,9 +444,14 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
             f"lowerdir={mirror},upperdir={upper},workdir={work},{self._overlay_opts}",
             self._cfg["overlay_mount"], mirror, cmd_string,
         ]
+        # Capture the generation before the spawn: a transition landing between here and the
+        # stamp would record the post-transition generation, and a command whose overlay
+        # predates the transition could then commit over what the other phase wrote.
+        with self._lock:
+            gen = self._gen
         proc = _popen_bash(argv, stdin_data, env={**self._env, "_SW_CNF": str(cmd_dir / "cnf")})
         proc._sw_dir = cmd_dir
-        proc._sw_gen = self._gen
+        proc._sw_gen = gen
         return proc
 
     def _wait_for_process(self, proc, *args, **kwargs) -> dict:
@@ -515,21 +530,47 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
                 self._gen += 1
             return self._desktop
 
-    def _detach_desktop(self) -> None:
-        """The desktop slept mid-session: hand the session back to the Pi and let execute() decide again."""
+    def _detach_desktop(self, desktop: DesktopEnvironment) -> None:
+        """Hand the session back to the Pi after *desktop* — the one that raised `_DesktopAsleep` — slept.
+
+        Identity-checked: by now another command may have switched to a new desktop, and clearing
+        that one would tear down a session in use — `cleanup()` sends `ssh -O exit` over the
+        ControlPath every connection to the host shares, killing other commands' sessions. No
+        `cleanup()` call here: the desktop unlinked its control sockets before it declared itself
+        asleep, so there is nothing to release; the dropped object's `__del__` reclaims it later.
+        """
         with self._commit_lock, self._lock:
-            desktop, self._desktop = self._desktop, None
+            if self._desktop is not desktop:
+                return  # a successor is serving other commands already; leave it and _gen alone
+            self._desktop = None
             self._gen += 1  # a command spawned before this must not commit after it
-        if desktop is not None:
-            desktop.cleanup()  # outside the locks; it only unlinks control sockets that are already gone
+
+    def _can_return_cwd(self, cwd: str) -> bool:
+        """Whether the session (and this command's) cwd can run on the Pi: both must normalise under
+        `desktop_path` and exist in `mirror_dir`. Checked on the reverse transition only — in the Pi
+        phase a cwd missing from the mirror legitimately fails its `cd` (exit 126) and wakes, which
+        is the existing behaviour. Refusing leaves `self.cwd` untouched; `_switch` hands it on.
+        """
+        desktop, mirror = self._cfg["desktop_path"], self._cfg["mirror_dir"]
+        for path in (self.cwd, cwd or self.cwd):
+            p = os.path.normpath(path)
+            if not os.path.isabs(p) or not Path(p).is_relative_to(desktop):
+                return False
+            if not os.path.isdir(os.path.join(mirror, os.path.relpath(p, desktop))):
+                return False
+        return True
 
     def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
+        returning = False
         if self._desktop is not None:
             try:
                 return self._run_desktop(command, cwd, **kwargs)
-            except _DesktopAsleep:
-                self._detach_desktop()  # fall through: the Pi decides whether it can take this command
-        if self._desktop is None and not _BG_RE.search(command):
+            except _DesktopAsleep as asleep:
+                self._detach_desktop(asleep.desktop)  # fall through: the Pi decides whether it can take this command
+                returning = self._desktop is None  # another command may have switched to a new desktop already
+        # The cwd guard belongs to the reverse transition only: a desktop-phase `cd /tmp` carries over
+        # into self.cwd, and on the Pi that directory is the Pi's real filesystem, outside the overlay.
+        if self._desktop is None and not _BG_RE.search(command) and (not returning or self._can_return_cwd(cwd)):
             reason = self._why_not_pi()
             if not reason:
                 try:
@@ -538,7 +579,16 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
                 except _NeedsDesktop:
                     reason = "command needs the desktop"
             logger.info("sleepwalk: switching to desktop: %s", reason)
-        return self._run_desktop(command, cwd, **kwargs)
+        try:
+            return self._run_desktop(command, cwd, **kwargs)
+        except _DesktopAsleep as asleep:
+            # The desktop the session just switched to failed both probes: it went back to sleep
+            # mid-handshake. That is a flap, not a sleep the Pi can take back — say so plainly
+            # instead of letting the private exception reach Hermes.
+            self._detach_desktop(asleep.desktop)
+            raise EnvironmentConnectionError(
+                "the desktop went back to sleep while the session switched to it; rerun the command"
+            )
 
     def _run_desktop(self, command: str, cwd: str, **kwargs: Any) -> dict:
         desktop = self._switch()

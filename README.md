@@ -34,9 +34,9 @@ commands run.
    changes, wakes the desktop and runs again there.
 4. If the desktop later suspends mid-session, the next command finds it asleep and hands the
    session back to the Pi instead of waking it — but only for work the Pi can do. A command the
-   Pi can't run, a background job, or a mirror that is not up to date still wakes the desktop.
-   Falling back does not wake the PC a second time: the wake that carried you to the desktop is
-   paid once.
+   Pi can't run, a background job, work whose directory is outside the synced workspace, or a
+   mirror that is not up to date still wakes the desktop. Falling back does not wake the PC a
+   second time: the wake that carried you to the desktop is paid once.
 
 A session left idle for longer than Hermes' terminal lifetime (five minutes by default) is rebuilt
 on its next command, so the phase is re-decided from scratch after any idle gap.
