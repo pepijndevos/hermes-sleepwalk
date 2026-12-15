@@ -31,8 +31,15 @@ commands run.
    finishes, its file changes are written back into the Syncthing folder and synced to the
    desktop the next time it's awake.
 3. The first command the Pi can't run (exit 127, "command not found") throws away its own
-   changes, wakes the desktop and runs again there. From then on the session stays on the
-   desktop.
+   changes, wakes the desktop and runs again there.
+4. If the desktop later suspends mid-session, the next command finds it asleep and hands the
+   session back to the Pi instead of waking it — but only for work the Pi can do. A command the
+   Pi can't run, a background job, or a mirror that is not up to date still wakes the desktop.
+   Falling back does not wake the PC a second time: the wake that carried you to the desktop is
+   paid once.
+
+A session left idle for longer than Hermes' terminal lifetime (five minutes by default) is rebuilt
+on its next command, so the phase is re-decided from scratch after any idle gap.
 
 The Pi only gets a small allowlist of programs (shell basics, coreutils, `rg`, `git`, `gh`,
 `jq`, …), so nothing accidentally builds aarch64 artefacts into your tree.
@@ -260,7 +267,9 @@ The rest of this README is the detailed design, for the curious and for contribu
   with 126 and moves the command to the desktop (it would be the wrong architecture anyway).
 - **Freshness assumption:** the mirror is treated as current when the Pi's Syncthing needs nothing.
   That holds because the desktop only suspends after an idle timeout, long enough to announce its
-  changes; edits the desktop never announced are invisible to the Pi.
+  changes; edits the desktop never announced are invisible to the Pi. Handing a session back to the
+  Pi mid-session rests on the same assumption: the desktop phase's last announce has to have landed
+  before it slept, or the Pi works from a mirror that is briefly behind.
 - **Missing-program detection is bash-side only.** Programs that an allowed program runs itself
   and whose failure it reports as an ordinary error are not detected: git hooks needing
   python/node, `git push` over ssh (no `ssh` on `PATH`), git's editor (`git commit` without `-m`),

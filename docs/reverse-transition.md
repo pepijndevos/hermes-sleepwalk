@@ -1,6 +1,6 @@
 # Design: Desktop → Pi Reverse Transition
 
-**Status:** Design proposal (no implementation in this commit)  
+**Status:** Implemented on this branch — always-on inside `PiEnvironment`, no config knob  
 **Branch:** `reverse-transition` (based on `main` at `76c8b8c`)  
 **Scope:** Allow an active sleepwalk session whose desktop has gone to sleep to fall back to the Pi for light work instead of waking the desktop via Wake-on-LAN.
 
@@ -20,7 +20,16 @@ Today a sleepwalk session is one-way (`Pi -> Desktop`):
 
 ## 2. Recommended Design
 
-**Summary:** Detect desktop sleep inside `DesktopEnvironment._before_execute()` (signalling `PiEnvironment.execute()` via a private `_DesktopAsleep` exception, mirroring `_NeedsDesktop`), gate the feature behind a new `plugin.yaml` boolean `return_to_pi` (default `false`), and when `return_to_pi: true` wrap desktop-born sessions in `PiEnvironment` too so *any* session can fall back when the desktop sleeps.
+**Summary (as decided by the owner, superseding the original proposal):** Detect desktop sleep inside `DesktopEnvironment._before_execute()` (signalling `PiEnvironment.execute()` via a private `_DesktopAsleep` exception, mirroring `_NeedsDesktop`). The transition is **always-on inside `PiEnvironment`**: there is no `return_to_pi` config key, `plugin.yaml` is untouched, and `SleepwalkProvider.create_environment()` is unchanged, so desktop-born sessions are not wrapped.
+
+Why no knob and no wrapping: `tools/terminal_tool_lifecycle.py:_cleanup_inactive_envs(300)` evicts environments inactive for more than five minutes, and the next command calls `ensure_task_env` → `create_environment` again, so the phase is re-decided after any idle gap. A session that starts desktop-born and then goes idle is rebuilt, and if the desktop has slept by then it comes back as a `PiEnvironment`. Wrapping desktop-born sessions therefore buys almost nothing, and always-on inside `PiEnvironment` is the simplest correct form. A standalone `DesktopEnvironment` — what `create_environment` returns when the desktop is awake — keeps waking: it is built with `fall_back=False`, so `_before_execute()` never raises `_DesktopAsleep`. That is why all 33 pre-existing tests pass unmodified.
+
+Two deviations from the plan below, both simplifications:
+
+- **No `_asleep` flag.** `_gen` subsumes it — anything waiting notices that `self._gen` moved and bails — so a second boolean encoding the same phase is redundant. Phase state stays in `_desktop` and `_gen` and nowhere else, which is what the `PiEnvironment` docstring now states.
+- **No `cwd` workspace check.** `PiEnvironment.__init__` already clamps `self.cwd` under `desktop_path`, and `_DesktopPaths._parse_cwd_marker` rewrites overlay paths back to `desktop_path`, so the session cwd is always inside the workspace. A cwd genuinely missing from the mirror fails its `cd` (exit 126 with the cwd marker), which `_wait_for_process` already turns into `_NeedsDesktop` → wake.
+
+The rest of this document — the trigger point, the viability guards, the ABA generation counter and the alternatives — is still the implementation plan. The `_parse_bool` / `plugin.yaml` / README-config-row work it describes for the knob is dropped.
 
 ### 2.1 Explicit Decisions (the 8 design questions)
 

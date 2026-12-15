@@ -91,6 +91,10 @@ class _NeedsDesktop(Exception):
     """A Pi command missed a tool: its changes are discarded and it runs on the desktop instead."""
 
 
+class _DesktopAsleep(Exception):
+    """The desktop slept mid-session; the PiEnvironment owning it may take the command back."""
+
+
 def _shared_mount(path: str) -> bool:
     """Whether the mount holding `path` propagates mounts to peers (mountinfo optional field)."""
     best, shared = "", False
@@ -298,10 +302,13 @@ class _DesktopPaths:
 
 
 class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
-    def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int) -> None:
+    def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int, fall_back: bool = False) -> None:
         self._cfg = cfg
         self._wake_lock = threading.Lock()
         self._synced = False
+        # Set only by PiEnvironment._switch: its owner may take the session back when we sleep, so a
+        # dead desktop is reported instead of woken. A standalone one must still wake.
+        self._fall_back = fall_back
         super().__init__(
             host=cfg["ssh_host"], user=cfg["ssh_user"], cwd=cwd, timeout=timeout,
             port=cfg["ssh_port"], key_path=cfg["ssh_key"], sync_files=False, persistent=False,
@@ -323,6 +330,10 @@ class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
                 for sock in self._control_sockets():
                     with contextlib.suppress(OSError):
                         sock.unlink()
+                # Both probes must agree before calling it asleep: the SSH one above and a fresh TCP
+                # one, so a transient blip does not hand the session back to a desktop that is awake.
+                if self._fall_back and not _ssh_up(self._cfg):
+                    raise _DesktopAsleep
                 _ensure_awake(self._cfg)
             if not self._synced:
                 _wait_desktop_synced(self._cfg)
@@ -330,6 +341,16 @@ class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
 
 
 class PiEnvironment(_DesktopPaths, BaseEnvironment):
+    """Runs commands on the Pi over the Syncthing mirror, delegating to the desktop when one needs it.
+
+    Phase state lives in two places and nowhere else: ``_desktop`` (None = on the Pi, set = on the
+    desktop) and ``_gen``, bumped on every transition. The legal transitions are Pi -> Desktop
+    (``_switch``, waking via WoL) and Desktop -> Pi (``_detach_desktop``, once the desktop is found
+    asleep and the command can run here). ``_gen`` is not redundant with ``_desktop``: that cannot
+    tell "never left the Pi" from "left and came back", and a command spawned before a transition
+    must not commit its overlay afterwards, or it overwrites what the other phase wrote.
+    """
+
     cleanup_stops_processes = False
 
     def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int) -> None:
@@ -338,6 +359,7 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         self._lock = threading.RLock()
         self._commit_lock = threading.Lock()  # concurrent commands: one commit at a time
         self._unscanned: set[str] = set()
+        self._gen = 0  # bumped on every phase transition; see the class docstring
 
         # The overlay is mounted at overlay_mount (AppArmor allows mount targets under /mnt only);
         # desktop_path is a symlink to it, so commands see the desktop's paths.
@@ -414,6 +436,7 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         ]
         proc = _popen_bash(argv, stdin_data, env={**self._env, "_SW_CNF": str(cmd_dir / "cnf")})
         proc._sw_dir = cmd_dir
+        proc._sw_gen = self._gen
         return proc
 
     def _wait_for_process(self, proc, *args, **kwargs) -> dict:
@@ -430,7 +453,7 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
                 raise _NeedsDesktop
             changed: list[str] = []
             with self._commit_lock:  # _switch takes it too: no commit once the session is on the desktop
-                if self._desktop is not None or _ssh_up(self._cfg):
+                if self._gen != proc._sw_gen or self._desktop is not None or _ssh_up(self._cfg):
                     res["output"] += ("\n[sleepwalk: the session moved to the desktop while this ran; "
                                       "its file changes were discarded — rerun it]")
                     return res
@@ -487,10 +510,25 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
                 if scan_error := self._scan():
                     raise EnvironmentConnectionError(f"{scan_error}; not switching to a stale desktop")
                 _ensure_awake(self._cfg)
-                self._desktop = DesktopEnvironment(self._cfg, cwd=self.cwd, timeout=self.timeout)
+                self._desktop = DesktopEnvironment(
+                    self._cfg, cwd=self.cwd, timeout=self.timeout, fall_back=True)
+                self._gen += 1
             return self._desktop
 
+    def _detach_desktop(self) -> None:
+        """The desktop slept mid-session: hand the session back to the Pi and let execute() decide again."""
+        with self._commit_lock, self._lock:
+            desktop, self._desktop = self._desktop, None
+            self._gen += 1  # a command spawned before this must not commit after it
+        if desktop is not None:
+            desktop.cleanup()  # outside the locks; it only unlinks control sockets that are already gone
+
     def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
+        if self._desktop is not None:
+            try:
+                return self._run_desktop(command, cwd, **kwargs)
+            except _DesktopAsleep:
+                self._detach_desktop()  # fall through: the Pi decides whether it can take this command
         if self._desktop is None and not _BG_RE.search(command):
             reason = self._why_not_pi()
             if not reason:
@@ -500,6 +538,9 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
                 except _NeedsDesktop:
                     reason = "command needs the desktop"
             logger.info("sleepwalk: switching to desktop: %s", reason)
+        return self._run_desktop(command, cwd, **kwargs)
+
+    def _run_desktop(self, command: str, cwd: str, **kwargs: Any) -> dict:
         desktop = self._switch()
         res = desktop.execute(command, cwd=cwd or self.cwd, **kwargs)
         self.cwd = desktop.cwd

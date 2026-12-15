@@ -34,7 +34,7 @@ for p in (str(HERMES_ROOT), str(REPO_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from sleepwalk import DEFAULT_ALLOWLIST, DesktopEnvironment, PiEnvironment, SleepwalkProvider, _rmtree  # noqa: E402
+from sleepwalk import DEFAULT_ALLOWLIST, DesktopEnvironment, PiEnvironment, SleepwalkProvider, _rmtree, _ssh_up  # noqa: E402
 from tools.environments.base import EnvironmentConnectionError  # noqa: E402
 
 _FAKE_SSH = """#!/usr/bin/env bash
@@ -257,6 +257,18 @@ class _Base(unittest.TestCase):
     def _assert_stayed_on_pi(self, env: PiEnvironment) -> None:
         self.assertEqual(self._wol_count(), 0)
         self.assertIsNone(env._desktop)
+
+    def _desktop_sleeps(self, env: PiEnvironment) -> None:
+        """Put the desktop back to sleep: free the SSH port and make the fake ssh report it dead."""
+        if self.pid_file.is_file():
+            for pid in map(int, self.pid_file.read_text().split()):
+                for p in _process_tree(pid):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(p, signal.SIGKILL)
+        _until(lambda: not _ssh_up(env._cfg), 15, "desktop port closed")
+        flag = self.root / "sleep_flag"
+        flag.write_text("1", encoding="utf-8")
+        os.environ["FAKE_SSH_FAIL_ONCE"] = str(flag)
 
 
 class TestSleepwalk(_Base):
@@ -633,6 +645,67 @@ class TestSleepwalk(_Base):
         desk._cfg["syncthing_url"] = good_url
         self.assertEqual(desk.execute(f"echo x >> {ran}")["returncode"], 0)
         self.assertTrue(ran.exists())
+
+    def test_desktop_sleep_hands_the_command_back_to_the_pi(self):
+        env = self._new_pi_env()
+        env.execute("no_such_tool_xyz")  # not allowlisted: 127 -> onto the desktop
+        self.assertIsNotNone(env._desktop)
+        self.assertTrue(env._desktop._fall_back)  # the Pi may take the session back
+        self._desktop_sleeps(env)
+        res = env.execute("echo pi-again > note-back.txt; cat note-back.txt")
+        self.assertIsNone(env._desktop)
+        self.assertIn("pi-again", res["output"])
+        self.assertEqual((self.mirror / "note-back.txt").read_text(), "pi-again\n")  # committed on the Pi
+        self.assertEqual(self._wol_count(), 1)  # the wake that got us here; falling back does not re-wake
+
+    def test_command_needing_the_desktop_still_wakes_it(self):
+        env = self._new_pi_env()
+        env.execute("no_such_tool_xyz")
+        self._desktop_sleeps(env)
+        env.execute("no_such_tool_xyz")  # still missing on the Pi: it must wake rather than fall back
+        self.assertEqual(self._wol_count(), 2)
+        self.assertIsNotNone(env._desktop)
+
+    def test_background_command_still_wakes_the_desktop(self):
+        env = self._new_pi_env()
+        env.execute("no_such_tool_xyz")
+        self._desktop_sleeps(env)
+        env.execute("nohup true; echo hermes_bg_test")  # a background job cannot be committed from the Pi
+        self.assertEqual(self._wol_count(), 2)
+        self.assertIsNotNone(env._desktop)
+
+    def test_unreachable_syncthing_wakes_instead_of_falling_back(self):
+        env = self._new_pi_env()
+        env.execute("no_such_tool_xyz")
+        self._desktop_sleeps(env)
+        env._cfg["syncthing_url"] = f"http://127.0.0.1:{_free_port()}"  # nothing listening
+        with self.assertRaisesRegex(EnvironmentConnectionError, "stale desktop"):
+            env.execute("echo x > never-ran.txt")
+        self.assertFalse((self.mirror / "never-ran.txt").exists())  # it did not silently run on the Pi
+
+    def test_gen_is_bumped_on_both_transitions(self):
+        env = self._new_pi_env()
+        self.assertEqual(env._gen, 0)
+        env.execute("no_such_tool_xyz")
+        self.assertEqual(env._gen, 1)  # Pi -> Desktop
+        self._desktop_sleeps(env)
+        env.execute("echo back")
+        self.assertEqual(env._gen, 2)  # Desktop -> Pi
+
+    def test_a_slow_pi_command_does_not_commit_after_a_round_trip(self):
+        # The ABA case: _desktop looks like "never left the Pi" again, but the mirror moved underneath.
+        env = self._new_pi_env()
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(pool.shutdown)
+        slow = pool.submit(env.execute, "sleep 3; echo stale > late.txt")
+        time.sleep(0.5)  # let it spawn and build its overlay
+        env.execute("no_such_tool_xyz")  # Pi -> Desktop
+        self._desktop_sleeps(env)  # Desktop -> Pi
+        (self.mirror / "fresh.txt").write_text("newer\n", encoding="utf-8")  # what the desktop phase wrote
+        res = slow.result(timeout=40)
+        self.assertIn("discarded", res["output"])
+        self.assertFalse((self.mirror / "late.txt").exists())  # the stale overlay was refused
+        self.assertEqual((self.mirror / "fresh.txt").read_text(), "newer\n")
 
     def test_real_sshd_keepalive_detects_sleep_and_rewakes(self):
         # Real unprivileged sshd + real ssh ControlMaster; SIGSTOP of the session simulates sleep.
