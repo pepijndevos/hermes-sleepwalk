@@ -317,9 +317,17 @@ class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
         # Set only by PiEnvironment._switch: its owner may take the session back when we sleep, so a
         # dead desktop is reported instead of woken. A standalone one must still wake.
         self._fall_back = fall_back
+        # probe_only gives this instance its own ControlPath (upstream's probe mechanism), so its
+        # cleanup() — explicit, or from __del__ once the session has moved on — can only ever close
+        # its own sockets, never the master a successor desktop shares at the deterministic
+        # user@host:port path. The other probe_only effects are moot or benign here: sync_files is
+        # already off, and without init_session() commands run under `bash -l` (upstream's own
+        # snapshot-less fallback). A standalone desktop keeps the shared path: it is never detached
+        # mid-session, so its cleanup at session end is the intended master release.
         super().__init__(
             host=cfg["ssh_host"], user=cfg["ssh_user"], cwd=cwd, timeout=timeout,
             port=cfg["ssh_port"], key_path=cfg["ssh_key"], sync_files=False, persistent=False,
+            probe_only=fall_back,
         )
 
     def _build_ssh_command(self, extra_args=None, send_env=()):
@@ -447,8 +455,9 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         # Capture the generation before the spawn: a transition landing between here and the
         # stamp would record the post-transition generation, and a command whose overlay
         # predates the transition could then commit over what the other phase wrote.
-        with self._lock:
-            gen = self._gen
+        # Plain read: the int attribute read is atomic, and the lock would only make this command
+        # wait behind _switch's whole wake wait or _scan's Syncthing calls.
+        gen = self._gen
         proc = _popen_bash(argv, stdin_data, env={**self._env, "_SW_CNF": str(cmd_dir / "cnf")})
         proc._sw_dir = cmd_dir
         proc._sw_gen = gen
@@ -534,10 +543,12 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         """Hand the session back to the Pi after *desktop* — the one that raised `_DesktopAsleep` — slept.
 
         Identity-checked: by now another command may have switched to a new desktop, and clearing
-        that one would tear down a session in use — `cleanup()` sends `ssh -O exit` over the
-        ControlPath every connection to the host shares, killing other commands' sessions. No
-        `cleanup()` call here: the desktop unlinked its control sockets before it declared itself
-        asleep, so there is nothing to release; the dropped object's `__del__` reclaims it later.
+        that one would tear down a session in use. No `cleanup()` call here, and none needed: the
+        retired desktop was built with its own ControlPath (`probe_only`), so its `cleanup()` —
+        whether called or later run by `__del__` when this command's handler drops the last
+        reference — iterates only its own socket family, which it unlinked when it declared itself
+        asleep. It can never name the shared `user@host:port` socket a successor rides, so the
+        `ssh -O exit` it sends can only ever hit sockets no other session uses.
         """
         with self._commit_lock, self._lock:
             if self._desktop is not desktop:

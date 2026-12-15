@@ -708,12 +708,14 @@ class TestSleepwalk(_Base):
     def test_concurrent_sleep_commands_share_one_desktop(self):
         # Review R1: two commands can both find the desktop asleep. The first re-switches to a new
         # desktop (holding _commit_lock through the whole wake); the second's detach lands on the
-        # lock only after that desktop exists and is in use. It must neither clear nor clean it up:
-        # cleanup() sends -O exit over the ControlPath every connection to the host shares.
+        # lock only after that desktop exists and is in use, and the second command then drops the
+        # dead desktop — its __del__ cleanup fires mid-test on its own thread. The stale detach must
+        # not clear the live successor, and the stale cleanup must not be able to close it: cleanup()
+        # sends ssh -O exit over the ControlPath family it knows, so the dead desktop's family must
+        # not contain the successor's socket.
         env = self._new_pi_env()
         env.execute("no_such_tool_xyz")  # D1 via WoL
         self._desktop_sleeps(env)  # port closed; fake ssh fails once
-        d1 = env._desktop  # keep D1 alive: its __del__ must not fire cleanup() mid-test
         os.environ.pop("FAKE_SSH_FAIL_ONCE")  # from here the marker below drives every probe
         asleep = self.root / "asleep"
         asleep.write_text("1")
@@ -724,36 +726,59 @@ class TestSleepwalk(_Base):
             f"echo wol >> {self.wol_log}; sleep 1; rm -f {asleep}; sleep 1; "
             f"setsid {srv} </dev/null >/dev/null 2>&1 & echo $! >> {self.pid_file}")
         created, ran_on, cleaned = [], [], []
+        a_probing, b_on_desktop = threading.Event(), threading.Event()
         orig_init, orig_exec, orig_cleanup = (
             DesktopEnvironment.__init__, DesktopEnvironment.execute, DesktopEnvironment.cleanup)
+        orig_probe = DesktopEnvironment._run_ssh
 
         def rec_init(d, *a, **k):
             orig_init(d, *a, **k)
             created.append(d)  # D1 predates the patch; only successors are recorded
 
         def rec_exec(d, *a, **k):
+            if a and a[0] == "echo b":
+                b_on_desktop.set()  # b committed to D1: PiEnvironment already picked it as the desktop
             res = orig_exec(d, *a, **k)
             ran_on.append(d)  # only completed runs; a raised _DesktopAsleep never gets here
             return res
 
         def rec_cleanup(d):
-            cleaned.append(_ssh_up(d._cfg))
+            cleaned.append(d)
             orig_cleanup(d)
 
-        for name, rec in (("__init__", rec_init), ("execute", rec_exec), ("cleanup", rec_cleanup)):
+        def rec_probe(d, remote_cmd, timeout):
+            if remote_cmd == "true":
+                a_probing.set()  # a's sleep probe runs under D1._wake_lock, for its whole duration
+            return orig_probe(d, remote_cmd, timeout)
+
+        for name, rec in (("__init__", rec_init), ("execute", rec_exec), ("cleanup", rec_cleanup),
+                          ("_run_ssh", rec_probe)):
             p = unittest.mock.patch.object(DesktopEnvironment, name, rec)
             p.start()
             self.addCleanup(p.stop)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             a = pool.submit(env.execute, "no_such_tool_xyz")
-            time.sleep(0.3)  # let a find D1 asleep, try the Pi, and start its slow re-switch
+            # Order the commands by signal, not by a fixed sleep: b is submitted only once a is
+            # inside its probe, holding D1._wake_lock. a cannot leave the probe (and so cannot
+            # detach) before the fake ssh's 1 s sleep ends, so b is guaranteed to enter D1's
+            # execute and hold D1 until its own detach lands — the race this test exists for.
+            self.assertTrue(a_probing.wait(30), "a never started probing the sleeping desktop")
             b = pool.submit(env.execute, "echo b")
+            self.assertTrue(b_on_desktop.wait(30), "b never entered the desktop phase")
             ra, rb = a.result(timeout=60), b.result(timeout=60)
         self.assertEqual(ra["returncode"], 127, ra)  # a: the tool is missing on the desktop too
         self.assertEqual(rb["returncode"], 0, rb)
-        # A stale detach must never clean up the live successor: cleanup() sends -O exit over the
-        # ControlPath every connection to the host shares (findings 1 and 2).
-        self.assertNotIn(True, cleaned, "a live (awake) desktop was cleaned up by a stale detach")
+        # b's handler drops the dead desktop when its except block ends, so its __del__ cleanup has
+        # already fired (inline on b's thread) — the stale-cleanup race is exercised, not masked by
+        # a keep-alive reference. It must not be able to reach the live successor: cleanup() sends
+        # -O exit over the ControlPath family the desktop knows, and a fall_back desktop's family is
+        # its own (probe_only), never the shared user@host:port socket the successor rides.
+        self.assertEqual(len(cleaned), 1, "the dead desktop's __del__ cleanup must fire mid-test")
+        successor = created[0]
+        for d in cleaned:
+            self.assertNotIn(
+                successor.control_socket, d._control_sockets(),
+                "the stale desktop's cleanup could close the live successor's ControlMaster")
         # The session converged on the one desktop a switched to: a stale detach neither spun up
         # another environment nor touched the live one.
         self.assertEqual(len(created), 1, "a stale detach must not spin up another desktop")
