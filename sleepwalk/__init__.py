@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import getpass
 import logging
 import os
@@ -29,20 +30,6 @@ from tools.environments.ssh import SSHEnvironment
 
 logger = logging.getLogger(__name__)
 
-# "name=alt" exposes *name*, falling back to the binary *alt* when *name* isn't installed.
-DEFAULT_ALLOWLIST = tuple("""
-    bash sh env printenv true false test [ expr which sleep timeout date uname nproc whoami id hostname
-    cat ls find rg fdfind fd=fdfind tree file stat du readlink realpath basename dirname
-    grep sed awk tr cut sort uniq comm join paste nl rev tac fold fmt expand unexpand numfmt iconv
-    head tail wc od strings xargs tee sponge
-    mkdir rmdir mktemp touch cp mv ln rm chmod truncate split csplit
-    diff diff3 sdiff cmp patch git gh
-    jq yq tomlq sqlite3
-    base64 md5sum sha1sum sha256sum sha512sum b2sum cksum
-    tar gzip gunzip zcat xz unxz zip unzip
-""".split())
-_SYS_DIRS = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/opt")
-_SYS_BIN_DIRS = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 _BG_RE = re.compile(r"\bnohup\b.*hermes_bg_")
 _NAME_RE = re.compile(r"[A-Za-z0-9._+\[-]+")
 try:  # Hermes ships PyYAML in some installs and only ruamel.yaml in others
@@ -78,10 +65,23 @@ find() {
 }
 export -f _sw_cnf command_not_found_handle command type hash which _sw_127 env timeout xargs find
 """
-# Runs as pid 1 of a fresh pid + private mount namespace: mount the overlay at overlay_mount, make the
+# One tiny executable per stubbed name, symlinked into the stub dir that comes first on PATH. It
+# records the not-found flag exactly like _sw_cnf, so a subprocess that execs the name through PATH
+# (pip calling gcc, make calling cc) trips the desktop wake too, not just bash noticing a missing
+# command; it says what happened and exits 127 like a command that isn't there.
+_SW_STUB = """#!/bin/sh
+printf '1\\n' >> "$_SW_CNF" 2>/dev/null || true
+printf '%s: not run on the Pi\\n' "$(basename "$0")" >&2
+exit 127
+"""
+# Runs as pid 1 of a fresh pid + private mount namespace: join the command's memory cgroup (writing
+# 0 moves the writer itself; children inherit), mount the overlay at the mount point, make the
 # mirror itself read-only (direct writes get EROFS; the overlay keeps its lower dir), then exec the
-# wrapped command. Arguments: mount binary, overlay options, overlay_mount, mirror_dir, command.
+# wrapped command. Arguments: mount binary, overlay options, mount point, mirror_dir, command,
+# cgroup ("" = no memory limit). Failing to join the cgroup exits 126, which wakes the desktop.
 _NS_SCRIPT = (
+    'if [ -n "$6" ]; then echo 0 > "$6"/cgroup.procs || '
+    '{ echo "sleepwalk: cannot join memory cgroup $6" >&2; exit 126; }; fi; '
     '"$1" -t overlay overlay -o "$2" "$3" && "$1" -o bind "$4" "$4" && "$1" -o bind,remount,ro "$4" '
     '&& exec /bin/bash --noprofile --norc -c "$5"'
 )
@@ -115,10 +115,6 @@ def _shared_mount(path: str) -> bool:
     return shared
 
 
-def _is_sys_path(path: str) -> bool:
-    return any(Path(path).is_relative_to(d) for d in _SYS_DIRS)
-
-
 def _load_cfg(ctx: Any = None) -> dict[str, Any]:
     def get(key: str, default: Any) -> Any:
         val = os.getenv(f"SLEEPWALK_{key.upper()}")
@@ -127,20 +123,19 @@ def _load_cfg(ctx: Any = None) -> dict[str, Any]:
                 val = ctx.get_config(key, None)
         return default if val in (None, "") else val
 
-    cfg = {k: get(k, spec.get("default", "")) for k, spec in _SCHEMA.items() if k != "allowlist"}
+    cfg = {k: get(k, spec.get("default", "")) for k, spec in _SCHEMA.items()}
     for key, val in cfg.items():
         cfg[key] = int(val) if _SCHEMA[key]["type"] == "int" else str(val).strip()
     for key in ("mirror_dir", "work_dir", "ssh_key"):
         cfg[key] = os.path.expanduser(cfg[key])
-    for key in ("desktop_path", "overlay_mount", "pi_home"):
+    for key in ("desktop_path", "pi_home"):
         cfg[key] = cfg[key] and os.path.normpath(os.path.expanduser(cfg[key]))
     cfg["pi_home"] = cfg["pi_home"] or os.path.dirname(cfg["desktop_path"])
     cfg["syncthing_url"] = cfg["syncthing_url"].rstrip("/")
     if "@" in cfg["ssh_host"] and not cfg["ssh_user"]:
         cfg["ssh_user"], cfg["ssh_host"] = cfg["ssh_host"].split("@", 1)
     cfg["ssh_user"] = cfg["ssh_user"] or getpass.getuser()
-    allow = get("allowlist", DEFAULT_ALLOWLIST)
-    cfg["allowlist"] = (allow.replace(",", " ").split() if isinstance(allow, str) else allow) or DEFAULT_ALLOWLIST
+    cfg["stubs"] = cfg["stubs"].replace(",", " ").split()
     return cfg
 
 
@@ -299,17 +294,13 @@ def _commit(upper: str, lower: str, changed: list[str]) -> None:
                     _remove(tmp)  # gone already unless something failed
 
 
-class _DesktopPaths:
-    """Report cwds under overlay_mount (`pwd -P` behind the desktop_path symlink) as desktop_path."""
+class DesktopEnvironment(SSHEnvironment):
+    # sshd exports these into every login session, and CLIs like agy switch to remote behaviour
+    # (dropping the keyring) when they see them. They are cleared for every desktop command:
+    # `env -u` in front of the remote command, an `unset` in the command wrapper, and the snapshot
+    # bootstrap itself, so they never enter the snapshot either.
+    _SSH_SESSION_VARS = "SSH_CONNECTION SSH_CLIENT SSH_TTY"
 
-    def _parse_cwd_marker(self, result: dict) -> None:
-        super()._parse_cwd_marker(result)
-        cwd, mnt = result.get("cwd"), self._cfg["overlay_mount"]
-        if cwd and mnt and Path(cwd).is_relative_to(mnt):
-            result["cwd"] = self._cfg["desktop_path"] + cwd[len(mnt):]
-
-
-class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
     def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int, fall_back: bool = False) -> None:
         self._cfg = cfg
         self._wake_lock = threading.Lock()
@@ -317,6 +308,9 @@ class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
         # Set only by PiEnvironment._switch: its owner may take the session back when we sleep, so a
         # dead desktop is reported instead of woken. A standalone one must still wake.
         self._fall_back = fall_back
+        # Only a standalone desktop (born with the desktop awake) tells the agent so; a desktop the
+        # Pi session switched to is announced by PiEnvironment._run_desktop instead.
+        self._note: str | None = None if fall_back else "[PC awake, running on the PC]"
         # probe_only gives this instance its own ControlPath (upstream's probe mechanism), so its
         # cleanup() — explicit, or from __del__ once the session has moved on — can only ever close
         # its own sockets, never the master a successor desktop shares at the deterministic
@@ -339,7 +333,24 @@ class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
     def _build_ssh_command(self, extra_args=None, send_env=()):
         keepalive = ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
         cmd = super()._build_ssh_command(extra_args=[*keepalive, *(extra_args or ())], send_env=send_env)
-        return [*cmd, shlex.quote(self._cfg["inhibit_exec"]), "--"]
+        names = self._SSH_SESSION_VARS.split()
+        return [*cmd, "env", *[a for n in names for a in ("-u", n)],
+                shlex.quote(self._cfg["inhibit_exec"]), "--"]
+
+    def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
+                  stdin_data: str | None = None) -> subprocess.Popen:
+        return super()._run_bash(
+            f"unset {self._SSH_SESSION_VARS} 2>/dev/null || true\n{cmd_string}",
+            login=login, timeout=timeout, stdin_data=stdin_data)
+
+    def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
+        res = super().execute(command, cwd=cwd, **kwargs)
+        # Only the terminal tool sets bounded_capture; file-op probes must not see the note,
+        # their sentinel parsing needs a clean output.
+        if self._note and kwargs.get("bounded_capture"):
+            res["output"] = self._note + "\n" + res["output"]
+            self._note = None
+        return res
 
     def _before_execute(self) -> None:
         with self._wake_lock:
@@ -362,7 +373,7 @@ class DesktopEnvironment(_DesktopPaths, SSHEnvironment):
                 self._synced = True
 
 
-class PiEnvironment(_DesktopPaths, BaseEnvironment):
+class PiEnvironment(BaseEnvironment):
     """Runs commands on the Pi over the Syncthing mirror, delegating to the desktop when one needs it.
 
     Phase state lives in two places and nowhere else: ``_desktop`` (None = on the Pi, set = on the
@@ -385,24 +396,31 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         self._unscanned: set[str] = set()
         self._gen = 0  # bumped on every phase transition; see the class docstring
 
-        # The overlay is mounted at overlay_mount (AppArmor allows mount targets under /mnt only);
-        # desktop_path is a symlink to it, so commands see the desktop's paths.
-        desktop, mnt = cfg["desktop_path"], cfg["overlay_mount"]
-        os.makedirs(mnt, exist_ok=True)
-        os.makedirs(os.path.dirname(desktop), exist_ok=True)
-        with contextlib.suppress(FileExistsError):
-            os.symlink(mnt, desktop)
-        if not os.path.islink(desktop) or os.readlink(desktop) != mnt:
+        # The overlay mounts directly at desktop_path — the desktop's real path — so Pi commands see
+        # the desktop's paths (docs/coherent-paths.md). A leftover pre-migration symlink is refused
+        # loudly instead of being mounted through.
+        desktop = cfg["desktop_path"]
+        if os.path.islink(desktop) or (os.path.lexists(desktop) and not _isdir(desktop)):
             raise EnvironmentConnectionError(
-                f"desktop_path {desktop} exists and is not a symlink to overlay_mount {mnt}"
-            )
+                f"desktop_path {desktop} must be a directory, not a symlink or file")
+        os.makedirs(desktop, exist_ok=True)
 
         # HOME (git/gh config and credentials) is container-local: never inside the synced tree.
         home, mirror = cfg["pi_home"], cfg["mirror_dir"]
         if any(Path(h).is_relative_to(t) for h in (home, os.path.realpath(home))
-               for t in (desktop, mnt, mirror, os.path.realpath(mirror))):
+               for t in (desktop, mirror, os.path.realpath(mirror))):
             raise EnvironmentConnectionError(f"pi_home {home} is inside the synced tree")
         os.makedirs(home, exist_ok=True)
+
+        # Every Pi command gets its own memory cgroup; an OOM kill recorded there wakes the desktop.
+        # A limit without a usable cgroup would run commands unlimited and unnoticed, so refuse.
+        self._memory_max = "" if cfg["memory_max"] in ("", "0") else cfg["memory_max"]
+        if self._memory_max:
+            cg = Path(cfg["cgroup"])
+            if not cg.is_dir() or not os.access(cg, os.W_OK | os.X_OK):
+                raise EnvironmentConnectionError(
+                    f"memory_max {self._memory_max} is set but the memory cgroup {cg} does not exist or "
+                    f"is not writable; run the HA add-on setup for it or set memory_max to 0")
 
         self._work_root = Path(tempfile.mkdtemp(prefix="sleepwalk-", dir=cfg["work_dir"] or None))
         cwd = os.path.normpath(os.path.join(desktop, "" if cwd == "~" else cwd or ""))
@@ -412,23 +430,11 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         bin_dir.mkdir()
         (self._work_root / "tmp").mkdir()
         env_sh.write_text(_BASH_ENV, encoding="utf-8")
-        path_dirs = [*os.environ.get("PATH", "").split(":"), *_SYS_BIN_DIRS]
-        search = ":".join(d for d in path_dirs if _is_sys_path(d))
-        for entry in dict.fromkeys(cfg["allowlist"]):
-            name, _, alt = entry.partition("=")
-            if not all(_NAME_RE.fullmatch(n) and n not in (".", "..") for n in (name, alt or name)):
-                raise EnvironmentConnectionError(f"invalid allowlist entry {entry!r}: expected name or name=alt")
-            if (bin_dir / name).is_symlink():
-                continue
-            for cand in filter(None, (name, alt)):
-                target = shutil.which(cand, path=search)
-                if target and _is_sys_path(os.path.realpath(target)):
-                    (bin_dir / name).symlink_to(target)
-                    break
+        self._install_stubs(bin_dir, cfg["stubs"])
 
-        # As root, `--propagation private` remounts `/`, which an AppArmor profile limited to
-        # mounts under /mnt refuses. "unchanged" is just as private when the mounts we touch
-        # already are (true in a Docker container); refuse loudly otherwise.
+        # As root, `--propagation private` remounts `/`, which a mount-scoped AppArmor profile
+        # refuses. "unchanged" is just as private when the mounts we touch already are (true in a
+        # Docker container); refuse loudly otherwise.
         self._unshare = [shutil.which("unshare") or "unshare", "--mount", "--propagation", "unchanged",
                          "--pid", "--fork", "--kill-child"]
         self._overlay_opts = "redirect_dir=off,metacopy=off"  # keep every change fully inside upper
@@ -437,13 +443,40 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
             self._unshare[self._unshare.index("unchanged")] = "private"
             self._overlay_opts += ",userxattr"
         else:
-            for p in (os.path.dirname(mnt), mirror):
+            for p in (desktop, mirror):
                 if _shared_mount(p):
                     raise EnvironmentConnectionError(f"{p} is on a shared mount; overlays would leak out")
         self._env = {
-            "PATH": str(bin_dir), "HOME": home, "TMPDIR": self.get_temp_dir(),
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "HOME": home, "TMPDIR": self.get_temp_dir(),
             "LANG": os.environ.get("LANG", "C.UTF-8"), "BASH_ENV": str(env_sh),
         }
+        self._note = (
+            f"[PC unavailable, running on the Pi; exit 126/127/137 (OOM at {self._memory_max}) wakes it]"
+            if self._memory_max else "[PC unavailable, running on the Pi; exit 126/127 wakes it]")
+
+    def _install_stubs(self, bin_dir: Path, patterns: list[str]) -> None:
+        """Symlink one stub executable per denied name into *bin_dir*, which comes first on PATH.
+
+        Glob patterns are expanded against the names the PATH dirs actually hold; literal names are
+        stubbed even when absent — cheap, future-proof. `ld*` is deliberately not a pattern, so the
+        loader (`ldd`, `ld.so`) keeps working."""
+        stub = self._work_root / "stub"
+        stub.write_text(_SW_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+        found: set[str] = set()
+        for d in os.environ.get("PATH", "").split(":"):
+            with contextlib.suppress(OSError):
+                found.update(os.listdir(d))
+        names: set[str] = set()
+        for pattern in patterns:
+            if any(c in pattern for c in "*?["):
+                names.update(n for n in found if fnmatch.fnmatchcase(n, pattern))
+            elif _NAME_RE.fullmatch(pattern) and pattern not in (".", ".."):
+                names.add(pattern)
+            else:
+                raise EnvironmentConnectionError(f"invalid stub pattern {pattern!r}")
+        for name in sorted(names):
+            os.symlink(stub, bin_dir / name)
 
     def get_temp_dir(self) -> str:
         return str(self._work_root / "tmp")
@@ -453,10 +486,11 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         upper, work = cmd_dir / "u", cmd_dir / "w"
         upper.mkdir()
         work.mkdir()
+        cg = self._make_cgroup()
         argv = [
             *self._unshare, "--", "/bin/sh", "-c", _NS_SCRIPT, "sh", shutil.which("mount") or "/bin/mount",
             f"lowerdir={mirror},upperdir={upper},workdir={work},{self._overlay_opts}",
-            self._cfg["overlay_mount"], mirror, cmd_string,
+            self._cfg["desktop_path"], mirror, cmd_string, str(cg) if cg else "",
         ]
         # Capture the generation before the spawn: a transition landing between here and the
         # stamp would record the post-transition generation, and a command whose overlay
@@ -467,7 +501,25 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
         proc = _popen_bash(argv, stdin_data, env={**self._env, "_SW_CNF": str(cmd_dir / "cnf")})
         proc._sw_dir = cmd_dir
         proc._sw_gen = gen
+        proc._sw_cg = cg
         return proc
+
+    def _make_cgroup(self) -> Path | None:
+        """The command's memory cgroup: a fresh dir under `cgroup` with the limits written. The
+        namespace script moves the command into it (writing 0 to cgroup.procs); it is removed after
+        the command, once its processes are gone."""
+        if not self._memory_max:
+            return None
+        cg = Path(self._cfg["cgroup"]) / f"cmd-{uuid.uuid4().hex}"
+        try:
+            cg.mkdir()
+            (cg / "memory.max").write_text(self._memory_max, encoding="utf-8")
+            (cg / "memory.swap.max").write_text("0", encoding="utf-8")
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                cg.rmdir()
+            raise EnvironmentConnectionError(f"setting up the memory cgroup {cg} failed: {e}") from e
+        return cg
 
     def _wait_for_process(self, proc, *args, **kwargs) -> dict:
         try:
@@ -475,11 +527,13 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
             rc = res["returncode"]
+            if (oom := self._oom_kills(proc._sw_cg) if proc._sw_cg else 0):
+                raise _NeedsDesktop  # an OOM kill wakes the desktop, even when the command exits 0
             if res.get("hermes_interrupted") or res.get("hermes_timed_out") or rc < 0:  # rc < 0: killed
                 res["output"] += "\n[sleepwalk: command did not finish; its file changes were discarded]"
                 return res
-            # 126 without a cwd marker is the wrapper's own failed `cd`
-            if (proc._sw_dir / "cnf").is_file() or rc == 127 or (rc == 126 and self._cwd_marker in res["output"]):
+            # 126 broadly: not executable, wrong architecture, the wrapper's own failed `cd`.
+            if (proc._sw_dir / "cnf").is_file() or rc in (126, 127):
                 raise _NeedsDesktop
             changed: list[str] = []
             with self._commit_lock:  # _switch takes it too: no commit once the session is on the desktop
@@ -508,6 +562,34 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
             with contextlib.suppress(Exception):
                 proc.stdout.close()  # the base closes it only on natural exit
             _rmtree(proc._sw_dir)
+            if proc._sw_cg:
+                self._drop_cgroup(proc._sw_cg)
+
+    @staticmethod
+    def _oom_kills(cg: Path) -> int:
+        """OOM kills recorded for *cg* — the signal an OOM-killed command leaves behind: the shell
+        around it may exit 0, but memory.events keeps the counter."""
+        try:
+            for line in (cg / "memory.events").read_text(encoding="utf-8").splitlines():
+                if line.startswith("oom_kill "):
+                    return int(line.split()[1])
+        except OSError as e:
+            logger.warning("sleepwalk: cannot read %s: %s", cg / "memory.events", e)
+        except ValueError:
+            pass
+        return 0
+
+    @staticmethod
+    def _drop_cgroup(cg: Path) -> None:
+        """Remove the command's cgroup once its processes are gone — they die with the pid
+        namespace, asynchronously, and a cgroup with tasks cannot be removed. A leak is logged,
+        not raised: the command's result stands."""
+        for _ in range(10):
+            with contextlib.suppress(OSError):
+                cg.rmdir()
+                return
+            time.sleep(0.1)
+        logger.warning("sleepwalk: memory cgroup %s outlived its command; left behind", cg)
 
     def _scan(self) -> str:
         """Announce committed mirror paths not yet scanned to Syncthing; returns the error."""
@@ -561,6 +643,7 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
                 return  # a successor is serving other commands already; leave it and _gen alone
             self._desktop = None
             self._gen += 1  # a command spawned before this must not commit after it
+            self._note = "[PC asleep, back on the Pi]"
 
     def _can_return_cwd(self, cwd: str) -> bool:
         """Whether the session (and this command's) cwd can run on the Pi: both must normalise under
@@ -592,7 +675,13 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
             if not reason:
                 try:
                     # A command handed to the background mid-run could not be committed: keep it foreground.
-                    return super().execute(command, cwd=cwd, **{**kwargs, "yield_handler": None})
+                    res = super().execute(command, cwd=cwd, **{**kwargs, "yield_handler": None})
+                    # Only the terminal tool sets bounded_capture; file-op probes must not see the
+                    # note, their sentinel parsing needs a clean output.
+                    if self._note and kwargs.get("bounded_capture"):
+                        res["output"] = self._note + "\n" + res["output"]
+                        self._note = None
+                    return res
                 except _NeedsDesktop:
                     reason = "command needs the desktop"
             logger.info("sleepwalk: switching to desktop: %s", reason)
@@ -608,9 +697,14 @@ class PiEnvironment(_DesktopPaths, BaseEnvironment):
             )
 
     def _run_desktop(self, command: str, cwd: str, **kwargs: Any) -> dict:
+        switched = self._desktop is None
         desktop = self._switch()
         res = desktop.execute(command, cwd=cwd or self.cwd, **kwargs)
         self.cwd = desktop.cwd
+        if switched:
+            self._note = None  # the Pi-phase note is void: this command ran on the desktop instead
+            if kwargs.get("bounded_capture"):
+                res["output"] = "[PC awoken, files synced, session continues on PC]\n" + res["output"]
         return res
 
     def cleanup(self) -> None:
@@ -636,7 +730,7 @@ class SleepwalkProvider(TerminalEnvironmentProvider):
         c = _load_cfg(self._ctx)
         return bool(
             shutil.which("unshare") and shutil.which("mount") and os.path.isdir(c["mirror_dir"])
-            and os.path.isabs(c["desktop_path"]) and os.path.isabs(c["overlay_mount"])
+            and os.path.isabs(c["desktop_path"])
             and all(c[k] for k in ("ssh_host", "syncthing_url", "syncthing_api_key", "syncthing_folder", "desktop_device_id"))
         )
 

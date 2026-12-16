@@ -34,7 +34,7 @@ for p in (str(HERMES_ROOT), str(REPO_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from sleepwalk import DEFAULT_ALLOWLIST, DesktopEnvironment, PiEnvironment, SleepwalkProvider, _rmtree, _ssh_up  # noqa: E402
+from sleepwalk import DesktopEnvironment, PiEnvironment, SleepwalkProvider, _rmtree, _ssh_up  # noqa: E402
 from tools.environments.base import EnvironmentConnectionError  # noqa: E402
 
 _FAKE_SSH = """#!/usr/bin/env bash
@@ -51,6 +51,7 @@ while [ $# -gt 0 ]; do
     *) shift; break ;;
   esac
 done
+export SSH_CONNECTION="192.0.2.1 192.0.2.2 22" SSH_CLIENT="192.0.2.1 192.0.2.2 22" SSH_TTY=/dev/pts/0
 exec bash -c "$*"
 """
 
@@ -120,6 +121,32 @@ def _write_exec(path: Path, content: str) -> Path:
     return path
 
 
+def _delegated_cgroup() -> Path | None:
+    """A cgroup with +memory distributed to children that this process lives below, or None when the
+    process's own cgroup is not delegated (the usual case: tests run as an unprivileged user in a
+    non-delegated session). Run the suite under `systemd-run --user --scope -p Delegate=yes` to
+    exercise the real OOM path."""
+    rel = Path("/proc/self/cgroup").read_text(encoding="utf-8").split("::")[1].strip()
+    scope = Path("/sys/fs/cgroup" + rel)
+    if not scope.is_dir() or not os.access(scope, os.W_OK | os.X_OK):
+        return None
+    try:
+        holder = scope / "sw-holder"  # the scope itself can only distribute controllers once task-free
+        holder.mkdir()
+        # Writing a pid moves that process: empty the scope (uv and the test process alike), then
+        # the scope can distribute +memory to the holder's children.
+        for pid in (scope / "cgroup.procs").read_text(encoding="utf-8").split():
+            with contextlib.suppress(OSError):
+                (holder / "cgroup.procs").write_text(f"{pid}\n")
+        cg = scope / "sleepwalk"
+        cg.mkdir()
+        (scope / "cgroup.subtree_control").write_text("+memory\n")
+        (cg / "cgroup.subtree_control").write_text("+memory\n")
+    except OSError:
+        return None
+    return cg
+
+
 def _snapshot_tree(root: Path) -> dict[str, tuple[int, bytes | str | None]]:
     """Relative paths -> (lstat mode, file bytes or symlink target)."""
     snap: dict[str, tuple[int, bytes | str | None]] = {}
@@ -151,12 +178,9 @@ class _Base(unittest.TestCase):
         (self.mirror / "hello.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
         (self.mirror / "sub").mkdir()
         (self.mirror / "sub" / "note.txt").write_text("from-mirror\n", encoding="utf-8")
-        # desktop_path (self.desktop) is a symlink to overlay_mount, as the plugin makes it on the Pi. The
-        # fake desktop's files live at overlay_mount, like the desktop's reverse symlink; Pi commands mount
-        # their private overlay over it.
-        self.mnt = self.root / "mnt" / "sleepwalk" / "code"
-        shutil.copytree(self.mirror, self.mnt)
-        self.desktop.symlink_to(self.mnt)
+        # desktop_path (self.desktop) is a real directory — the Pi overlay mounts directly onto it, so
+        # Pi commands see mirror content there and desktop-phase commands see what is in it.
+        shutil.copytree(self.mirror, self.desktop, dirs_exist_ok=True)
         (self.desktop / "sub" / "note.txt").write_text("from-desktop\n", encoding="utf-8")
 
         _write_exec(self.fakebin / "ssh", _FAKE_SSH)
@@ -175,7 +199,7 @@ class _Base(unittest.TestCase):
             "PATH": f"{self.fakebin}:{os.environ.get('PATH', '')}", "HERMES_HOME": str(self.root / "hermes_home"),
             "TERMINAL_ENV": "sleepwalk", "TERMINAL_CWD": str(self.desktop),
             "SLEEPWALK_MIRROR_DIR": str(self.mirror), "SLEEPWALK_DESKTOP_PATH": str(self.desktop),
-            "SLEEPWALK_OVERLAY_MOUNT": str(self.mnt),
+            "SLEEPWALK_MEMORY_MAX": "0",  # no cgroup in the test environment; dedicated tests opt in
             "SLEEPWALK_WORK_DIR": str(self.root / "work"), "SLEEPWALK_SSH_HOST": "127.0.0.1",
             "SLEEPWALK_SSH_WAIT_TIMEOUT": "5", "SLEEPWALK_INHIBIT_EXEC": "inhibit-exec",
             "SLEEPWALK_SYNCTHING_URL": f"http://127.0.0.1:{self.syncthing.server_port}",
@@ -277,33 +301,56 @@ class TestSleepwalk(_Base):
         report = validate_plugin_dir(REPO_ROOT / "sleepwalk")
         self.assertTrue(report.ok, f"validation failed: {report.failures}")
 
-    def test_desktop_path_symlink_to_overlay_mount(self):
+    def test_overlay_mounts_directly_at_desktop_path(self):
+        # A leftover pre-migration symlink (or a file) is refused loudly instead of mounted through.
+        _rmtree(self.desktop)
+        self.desktop.symlink_to(self.mirror)
+        with self.assertRaisesRegex(EnvironmentConnectionError, "must be a directory"):
+            self._new_pi_env()
         self.desktop.unlink()
-        _rmtree(self.root / "mnt")
-        env = self._new_pi_env()  # creates overlay_mount (with parents) and the symlink
-        self.assertEqual(os.readlink(self.desktop), str(self.mnt))
-        self.assertEqual(list(self.mnt.iterdir()), [])  # the overlay is private to each command
+        self.desktop.write_text("not a directory", encoding="utf-8")
+        with self.assertRaisesRegex(EnvironmentConnectionError, "must be a directory"):
+            self._new_pi_env()
+        self.desktop.unlink()
+        env = self._new_pi_env()  # creates the mount point
         res = env.execute("pwd; cat sub/note.txt; readlink -f hello.txt; echo w > w.txt")
-        self.assertEqual(res["output"].split(), [str(self.desktop), "from-mirror", str(self.mnt / "hello.txt")])
+        self.assertEqual(res["output"].split(), [str(self.desktop), "from-mirror", str(self.desktop / "hello.txt")])
         self.assertEqual((self.mirror / "w.txt").read_text(), "w\n")
         env.execute("cd sub")
-        self.assertEqual(env.cwd, str(self.desktop / "sub"))  # not the overlay_mount path `pwd -P` reports
+        self.assertEqual(env.cwd, str(self.desktop / "sub"))
         self._new_pi_env()  # idempotent
-        self.desktop.unlink()
-        self.desktop.mkdir()
-        with self.assertRaisesRegex(EnvironmentConnectionError, "not a symlink to overlay_mount"):
-            self.provider.create_environment(cwd=str(self.desktop), timeout=30)
+        self.assertEqual(self._new_pi_env(cwd="~").cwd, str(self.desktop))
 
-    def test_allowlist_alias_falls_back_to_alternative(self):
-        os.environ["SLEEPWALK_ALLOWLIST"] = " ".join((*DEFAULT_ALLOWLIST, "no_such_999=cat", "ls=cat", "no_such_997=no_such_998"))
-        bin_dir = self._new_pi_env()._work_root / "bin"
-        self.assertEqual(Path(os.readlink(bin_dir / "no_such_999")).name, "cat")
-        self.assertEqual(Path(os.readlink(bin_dir / "ls")).name, "ls")
-        self.assertFalse((bin_dir / "no_such_997").is_symlink())
-        for bad in ("=x", "..=bash", "x=.", "a/b", "="):
-            os.environ["SLEEPWALK_ALLOWLIST"] = f"cat {bad}"
-            with self.assertRaisesRegex(EnvironmentConnectionError, "invalid allowlist entry"):
-                self.provider.create_environment(cwd=str(self.desktop), timeout=30)
+    def test_stubs_shadow_names_and_trip_the_wake(self):
+        for bad in ("=x", "..", "a/b"):
+            os.environ["SLEEPWALK_STUBS"] = f"cat {bad}"
+            with self.assertRaisesRegex(EnvironmentConnectionError, "invalid stub pattern"):
+                self._new_pi_env()
+        # `cat` exists on the Pi, but the stub shadows it: running it trips the wake and the command
+        # reruns on the desktop. Glob patterns stub what the PATH holds; literals are stubbed even
+        # when absent (make is not installed here, yet the stub exists).
+        _write_exec(self.fakebin / "aarch64-linux-gnu-gcc", "#!/bin/sh\necho real-gcc\n")
+        os.environ["SLEEPWALK_STUBS"] = "cat make *-linux-gnu-*"
+        env = self._new_pi_env()
+        stub_dir = env._work_root / "bin"
+        for name in ("cat", "make", "aarch64-linux-gnu-gcc"):
+            self.assertTrue((stub_dir / name).is_symlink(), name)
+        p = subprocess.run([str(stub_dir / "make"), "--version"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 127)
+        self.assertIn("make: not run on the Pi", p.stderr)
+        res = env.execute("echo pi > pi.txt; cat hello.txt")
+        self.assertEqual(self._wol_count(), 1)
+        self.assertIn("alpha", res["output"])  # reran on the desktop with the real cat
+        self.assertFalse((self.mirror / "pi.txt").exists())  # the Pi run's changes were discarded
+        self.assertTrue((self.desktop / "pi.txt").exists())
+
+    def test_a_subprocess_exec_of_a_stub_trips_the_wake(self):
+        # python3 exists on the Pi; make is stubbed by the default patterns even though nothing runs
+        # it from bash. subprocess execs make through PATH: only the stub's flag catches it.
+        env = self._new_pi_env()
+        res = env.execute("python3 -c 'import subprocess; subprocess.run([\"make\", \"--version\"], capture_output=True)'")
+        self.assertEqual(res["returncode"], 0, res)  # python exits 0: the trip is the flag alone
+        self.assertEqual(self._wol_count(), 1)
 
     def test_home_is_pi_local_outside_the_synced_tree(self):
         before = _snapshot_tree(self.mirror)
@@ -456,22 +503,24 @@ class TestSleepwalk(_Base):
         self.assertIn("got=alpha", read_res["output"])
         self._assert_stayed_on_pi(env_ok)
 
-        # execute_code's exact python3 check switches and succeeds on the desktop.
-        py_res = env_ok.execute("command -v python3 >/dev/null 2>&1 && echo OK", cwd="/", timeout=15)
+        # A stubbed name that exists on the Pi (python3) switches too, and succeeds on the desktop.
+        os.environ["SLEEPWALK_STUBS"] = "python3"
+        env_py = self._new_pi_env(fresh_port=True)
+        py_res = env_py.execute("python3 --version", timeout=15)
         self.assertEqual(py_res["returncode"], 0, py_res)
-        self.assertIn("OK", py_res["output"])
+        self.assertIn("Python", py_res["output"])
         self.assertEqual(self._wol_count(), 1)
 
         for cmd in (
             "command -v no_such_git_999 || echo missing",
-            "type python3 >/dev/null 2>&1 || echo missing",
-            "hash python3 2>/dev/null || echo missing",
+            "type no_such_prog_999 >/dev/null 2>&1 || echo missing",
+            "hash no_such_prog_999 2>/dev/null || echo missing",
             # Review N2: probes and programs that run a missing program without bash noticing.
-            "which node >/dev/null 2>&1 || echo missing",
-            "env node --version; echo rc=$?",
-            "timeout 5 node --version; echo rc=$?",
-            "echo x | xargs node; echo rc=$?",
-            "find . -maxdepth 0 -exec node {} \\;",
+            "which no_such_prog_999 >/dev/null 2>&1 || echo missing",
+            "env no_such_prog_999 --version; echo rc=$?",
+            "timeout 5 no_such_prog_999 --version; echo rc=$?",
+            "echo x | xargs no_such_prog_999; echo rc=$?",
+            "find . -maxdepth 0 -exec no_such_prog_999 {} \\;",
         ):
             before_wol = self._wol_count()
             env = self._new_pi_env(fresh_port=True)
@@ -480,20 +529,96 @@ class TestSleepwalk(_Base):
             self.assertEqual(self._wol_count(), before_wol + 1, cmd)
             self.assertIsNotNone(env._desktop, cmd)
 
-    def test_exit_126_switches_except_wrapper_cd_failure(self):
+    def test_exit_126_and_127_wake_the_desktop(self):
+        # 126: the mirror's copy lost its exec bit; the desktop's has it.
         (self.mirror / "run.sh").write_text("#!/usr/bin/env bash\necho from-mirror-sh\n", encoding="utf-8")
         (self.mirror / "run.sh").chmod(0o644)
         _write_exec(self.desktop / "run.sh", "#!/usr/bin/env bash\necho from-desktop-sh\n")
 
         env = self._new_pi_env()
-        bad_cd = env.execute("echo hi", cwd=str(self.desktop / "no-such-dir"))
-        self.assertEqual(bad_cd["returncode"], 126, bad_cd)
-        self._assert_stayed_on_pi(env)
-
         res = env.execute("./run.sh")
         self.assertEqual(res["returncode"], 0, res)
         self.assertIn("from-desktop-sh", res["output"])
         self.assertEqual(self._wol_count(), 1)
+
+        # 126 from the wrapper's own failed `cd` wakes too: 126 is broadly "needs the desktop" now.
+        env2 = self._new_pi_env(fresh_port=True)
+        bad = env2.execute("echo hi", cwd=str(self.desktop / "no-such-dir"))
+        self.assertEqual(bad["returncode"], 126, bad)
+        self.assertEqual(self._wol_count(), 2)
+
+    def test_exit_1_and_139_stay_on_the_pi(self):
+        env = self._new_pi_env()
+        self.assertEqual(env.execute("exit 1")["returncode"], 1)
+        # A child killed by SIGSEGV: bash reports 139. Not a trip code.
+        self.assertEqual(
+            env.execute("python3 -c 'import os; os.kill(os.getpid(), 11)'")["returncode"], 139)
+        self._assert_stayed_on_pi(env)
+        self.assertEqual(self._wol_count(), 0)
+
+    def test_phase_notes_appear_once_per_event(self):
+        env = self._new_pi_env()
+        res = env.execute("true", bounded_capture=True)
+        self.assertTrue(res["output"].startswith("[PC unavailable, running on the Pi; exit 126/127 wakes it]\n"), res)
+        res = env.execute("true", bounded_capture=True)
+        self.assertNotIn("[PC", res["output"])  # never repeated on later commands
+        # The command that triggers the switch gets its own note, once.
+        res = env.execute("no_such_tool_xyz", bounded_capture=True)
+        self.assertTrue(res["output"].startswith("[PC awoken, files synced, session continues on PC]\n"), res)
+        res = env.execute("true", bounded_capture=True)
+        self.assertNotIn("[PC", res["output"])
+
+    def test_hand_back_to_the_pi_is_announced_once(self):
+        env = self._new_pi_env()
+        env.execute("no_such_tool_xyz")  # onto the desktop
+        self._desktop_sleeps(env)
+        res = env.execute("true", bounded_capture=True)
+        self.assertTrue(res["output"].startswith("[PC asleep, back on the Pi]\n"), res)
+        res = env.execute("true", bounded_capture=True)
+        self.assertNotIn("[PC", res["output"])
+
+    def test_desktop_born_session_is_announced_once(self):
+        self._open_port()
+        desk = self._create(DesktopEnvironment)
+        res = desk.execute("true", bounded_capture=True)
+        self.assertTrue(res["output"].startswith("[PC awake, running on the PC]\n"), res)
+        res = desk.execute("true", bounded_capture=True)
+        self.assertNotIn("[PC", res["output"])
+
+    def test_desktop_commands_do_not_see_ssh_session_vars(self):
+        # The fake ssh exports them like sshd does; a desktop command must see none of them, and the
+        # snapshot must not have captured them either.
+        self._open_port()
+        desk = self._create(DesktopEnvironment)
+        res = desk.execute("env | grep -E '^SSH_(CONNECTION|CLIENT|TTY)=' || echo none")
+        self.assertIn("none", res["output"], res)
+        snap = Path(desk._snapshot_path).read_text(encoding="utf-8")
+        for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+            self.assertNotIn(var, snap)
+
+    def test_memory_max_without_a_usable_cgroup_fails_loudly(self):
+        os.environ["SLEEPWALK_MEMORY_MAX"] = "500M"
+        os.environ["SLEEPWALK_CGROUP"] = str(self.root / "no-such-cgroup")
+        with self.assertRaisesRegex(EnvironmentConnectionError, "memory cgroup"):
+            self._new_pi_env()
+        os.environ["SLEEPWALK_MEMORY_MAX"] = "0"  # disables: no cgroup needed, and the note adapts
+        env = self._new_pi_env()
+        self.assertTrue(env.execute("true", bounded_capture=True)["output"].startswith(
+            "[PC unavailable, running on the Pi; exit 126/127 wakes it]"))
+
+    def test_oom_kill_trips_the_wake(self):
+        cg = _delegated_cgroup()
+        if cg is None:
+            self.skipTest("no delegated user cgroup: run the suite under systemd-run --user --scope -p Delegate=yes")
+        os.environ["SLEEPWALK_CGROUP"] = str(cg)
+        os.environ["SLEEPWALK_MEMORY_MAX"] = "100M"
+        env = self._new_pi_env()
+        res = env.execute("python3 -c 'x=bytearray(300*2**20); print(\"allocated\")'")
+        # OOM-killed on the Pi (the memory.events counter, not the exit code: the shell around the
+        # killed child may exit 0) -> rerun on the desktop, where the allocation succeeds.
+        self.assertEqual(self._wol_count(), 1)
+        self.assertEqual(res["returncode"], 0, res)
+        self.assertIn("allocated", res["output"])
 
     def test_interrupted_pi_command_rolls_back_without_switch(self):
         from tools.interrupt import set_interrupt
@@ -648,7 +773,7 @@ class TestSleepwalk(_Base):
 
     def test_desktop_sleep_hands_the_command_back_to_the_pi(self):
         env = self._new_pi_env()
-        env.execute("no_such_tool_xyz")  # not allowlisted: 127 -> onto the desktop
+        env.execute("no_such_tool_xyz")  # missing on the Pi: 127 -> onto the desktop
         self.assertIsNotNone(env._desktop)
         self._desktop_sleeps(env)
         res = env.execute("echo pi-again > note-back.txt; cat note-back.txt")
@@ -824,7 +949,7 @@ class TestSleepwalk(_Base):
         # reverse transition a session cwd that left desktop_path, an explicit cwd outside it, or a
         # directory that exists only on the desktop must wake — /tmp and ~ exist on the Pi, so
         # running there would touch the Pi's real filesystem outside the overlay.
-        note = str(self.desktop / "sub" / "note.txt")  # from-desktop via the symlink, via the overlay from-mirror
+        note = str(self.desktop / "sub" / "note.txt")  # from-desktop in the desktop phase, from-mirror in the overlay
         for case in ("left-workspace", "explicit-outside", "missing-from-mirror"):
             with self.subTest(case=case):
                 env = self._new_pi_env(fresh_port=True)
@@ -964,10 +1089,10 @@ class TestSyncthingBarriers(_Base):
 
     def setUp(self):
         super().setUp()
-        _rmtree(self.mnt)
-        self.mnt.mkdir()
+        _rmtree(self.desktop)
+        self.desktop.mkdir()
         self.folder = uuid.uuid4().hex[:10]
-        for st, path in ((self.pi, self.mirror), (self.desk, self.mnt)):
+        for st, path in ((self.pi, self.mirror), (self.desk, self.desktop)):
             st.api("/rest/config/folders", "POST", {
                 "id": self.folder, "path": str(path), "type": "sendreceive", "fsWatcherEnabled": False,
                 "rescanIntervalS": 3600, "devices": [{"deviceID": self.pi.id}, {"deviceID": self.desk.id}],

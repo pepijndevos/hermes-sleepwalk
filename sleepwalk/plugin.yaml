@@ -1,5 +1,5 @@
 name: sleepwalk
-version: 0.1.0
+version: 0.2.0
 description: Pi-first terminal backend that wakes the desktop on demand
 kind: backend
 requires_hermes: ">=0.23"
@@ -11,11 +11,7 @@ config_schema:
   desktop_path:
     type: str
     required: true
-    description: Real workspace path on the desktop (on the Pi a symlink to overlay_mount, created by the plugin)
-  overlay_mount:
-    type: str
-    required: true
-    description: Pi-phase overlay mount point, under /mnt (e.g. /mnt/sleepwalk/code)
+    description: Real workspace path on the desktop; on the Pi the per-command overlay mounts directly onto it
   pi_home:
     type: str
     default: ""
@@ -48,9 +44,18 @@ config_schema:
     type: str
     default: "inhibit-exec"
     description: Command or path on the desktop that holds the logind idle inhibitor
-  allowlist:
-    type: list
-    description: Commands allowed on PATH during the Pi phase
+  stubs:
+    type: str
+    default: "gcc* g++* c89-gcc c99-gcc cc c++ cpp* *-linux-gnu-* as ld ld.bfd ld.gold make gmake cmake ninja cargo rustc go"
+    description: Space/comma-separated fnmatch patterns of command names denied on the Pi; each stubbed name trips the desktop wake. Literal names are stubbed even when absent
+  cgroup:
+    type: str
+    default: /sys/fs/cgroup/sleepwalk
+    description: Memory cgroup for Pi commands (the HA add-on prepares it); one dir per command is created under it
+  memory_max:
+    type: str
+    default: 500M
+    description: Memory cap per Pi command (e.g. 500M); 0 disables the limit. An OOM kill trips the desktop wake
   work_dir:
     type: str
     default: ""
