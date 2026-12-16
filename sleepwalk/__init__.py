@@ -297,8 +297,8 @@ def _commit(upper: str, lower: str, changed: list[str]) -> None:
 class DesktopEnvironment(SSHEnvironment):
     # sshd exports these into every login session, and CLIs like agy switch to remote behaviour
     # (dropping the keyring) when they see them. They are cleared for every desktop command:
-    # `env -u` in front of the remote command, an `unset` in the command wrapper, and the snapshot
-    # bootstrap itself, so they never enter the snapshot either.
+    # `env -u` in front of the remote command — before inhibit-exec and the login profile run —
+    # and the snapshot bootstrap rides the same command, so they never enter the snapshot either.
     _SSH_SESSION_VARS = "SSH_CONNECTION SSH_CLIENT SSH_TTY"
 
     def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int, fall_back: bool = False) -> None:
@@ -336,12 +336,6 @@ class DesktopEnvironment(SSHEnvironment):
         names = self._SSH_SESSION_VARS.split()
         return [*cmd, "env", *[a for n in names for a in ("-u", n)],
                 shlex.quote(self._cfg["inhibit_exec"]), "--"]
-
-    def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
-                  stdin_data: str | None = None) -> subprocess.Popen:
-        return super()._run_bash(
-            f"unset {self._SSH_SESSION_VARS} 2>/dev/null || true\n{cmd_string}",
-            login=login, timeout=timeout, stdin_data=stdin_data)
 
     def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
         res = super().execute(command, cwd=cwd, **kwargs)
@@ -413,14 +407,24 @@ class PiEnvironment(BaseEnvironment):
         os.makedirs(home, exist_ok=True)
 
         # Every Pi command gets its own memory cgroup; an OOM kill recorded there wakes the desktop.
-        # A limit without a usable cgroup would run commands unlimited and unnoticed, so refuse.
-        self._memory_max = "" if cfg["memory_max"] in ("", "0") else cfg["memory_max"]
+        # A limit without a usable cgroup would run commands unlimited and unnoticed, so refuse:
+        # a plain directory would silently get regular files instead of limits.
+        self._memory_max = "" if cfg["memory_max"] == "0" else cfg["memory_max"]
         if self._memory_max:
             cg = Path(cfg["cgroup"])
             if not cg.is_dir() or not os.access(cg, os.W_OK | os.X_OK):
                 raise EnvironmentConnectionError(
                     f"memory_max {self._memory_max} is set but the memory cgroup {cg} does not exist or "
                     f"is not writable; run the HA add-on setup for it or set memory_max to 0")
+            try:
+                controllers = (cg / "cgroup.subtree_control").read_text(encoding="utf-8").split()
+            except OSError:
+                controllers = []
+            if "memory" not in controllers:
+                raise EnvironmentConnectionError(
+                    f"memory_max {self._memory_max} is set but {cg}/cgroup.subtree_control does not "
+                    f"enable the memory controller for its children; run the HA add-on setup for it "
+                    f"or set memory_max to 0")
 
         self._work_root = Path(tempfile.mkdtemp(prefix="sleepwalk-", dir=cfg["work_dir"] or None))
         cwd = os.path.normpath(os.path.join(desktop, "" if cwd == "~" else cwd or ""))
@@ -498,7 +502,13 @@ class PiEnvironment(BaseEnvironment):
         # Plain read: the int attribute read is atomic, and the lock would only make this command
         # wait behind _switch's whole wake wait or _scan's Syncthing calls.
         gen = self._gen
-        proc = _popen_bash(argv, stdin_data, env={**self._env, "_SW_CNF": str(cmd_dir / "cnf")})
+        try:
+            proc = _popen_bash(argv, stdin_data, env={**self._env, "_SW_CNF": str(cmd_dir / "cnf")})
+        except OSError:
+            if cg:  # the command never started: do not leave its cgroup behind
+                with contextlib.suppress(OSError):
+                    cg.rmdir()
+            raise
         proc._sw_dir = cmd_dir
         proc._sw_gen = gen
         proc._sw_cg = cg
@@ -625,6 +635,7 @@ class PiEnvironment(BaseEnvironment):
                 self._desktop = DesktopEnvironment(
                     self._cfg, cwd=self.cwd, timeout=self.timeout, fall_back=True)
                 self._gen += 1
+                self._note = "[PC awoken, files synced, session continues on PC]"  # voids the Pi-phase note
             return self._desktop
 
     def _detach_desktop(self, desktop: DesktopEnvironment) -> None:
@@ -644,6 +655,15 @@ class PiEnvironment(BaseEnvironment):
             self._desktop = None
             self._gen += 1  # a command spawned before this must not commit after it
             self._note = "[PC asleep, back on the Pi]"
+
+    def _take_note(self, kwargs: dict[str, Any]) -> str | None:
+        """The pending phase note, taken exactly once under the lock — only terminal-tool commands
+        (bounded_capture) see it; file-op probes parse a clean output."""
+        with self._lock:
+            if kwargs.get("bounded_capture") and self._note:
+                note, self._note = self._note, None
+                return note
+            return None
 
     def _can_return_cwd(self, cwd: str) -> bool:
         """Whether the session (and this command's) cwd can run on the Pi: both must normalise under
@@ -676,11 +696,8 @@ class PiEnvironment(BaseEnvironment):
                 try:
                     # A command handed to the background mid-run could not be committed: keep it foreground.
                     res = super().execute(command, cwd=cwd, **{**kwargs, "yield_handler": None})
-                    # Only the terminal tool sets bounded_capture; file-op probes must not see the
-                    # note, their sentinel parsing needs a clean output.
-                    if self._note and kwargs.get("bounded_capture"):
-                        res["output"] = self._note + "\n" + res["output"]
-                        self._note = None
+                    if note := self._take_note(kwargs):
+                        res["output"] = note + "\n" + res["output"]
                     return res
                 except _NeedsDesktop:
                     reason = "command needs the desktop"
@@ -697,14 +714,11 @@ class PiEnvironment(BaseEnvironment):
             )
 
     def _run_desktop(self, command: str, cwd: str, **kwargs: Any) -> dict:
-        switched = self._desktop is None
         desktop = self._switch()
         res = desktop.execute(command, cwd=cwd or self.cwd, **kwargs)
         self.cwd = desktop.cwd
-        if switched:
-            self._note = None  # the Pi-phase note is void: this command ran on the desktop instead
-            if kwargs.get("bounded_capture"):
-                res["output"] = "[PC awoken, files synced, session continues on PC]\n" + res["output"]
+        if note := self._take_note(kwargs):  # set by _switch under its lock: shown exactly once
+            res["output"] = note + "\n" + res["output"]
         return res
 
     def cleanup(self) -> None:

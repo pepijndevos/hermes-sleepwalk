@@ -166,13 +166,15 @@ as `cargo --version`. The desktop should wake up, and `uname -m` now says `x86_6
 
 The Pi side mounts an overlay per command directly onto `desktop_path`. In a container that needs
 root, `CAP_SYS_ADMIN` and an AppArmor profile that allows exactly those mounts: an overlay onto
-`desktop_path`, a bind of `mirror_dir` onto itself and that bind's read-only remount. Nothing
-else. The `sleepwalk` branch of the Home Assistant app
+`desktop_path`, a bind of `/config/home` onto `/home/<user>`, a bind of `mirror_dir` onto itself
+and that bind's read-only remount, and a read-write remount of `/sys/fs/cgroup`. Nothing else.
+The `sleepwalk` branch of the Home Assistant app
 [hermes-ha-addon](https://github.com/pepijndevos/hermes-ha-addon/tree/sleepwalk) ships such a
 profile (`hermes_agent/apparmor.txt`), bind-mounts the persistent home onto `desktop_path`'s
 parent, and prepares the memory cgroup Pi commands run in (`cgroup`/`memory_max`, see the
-configuration reference). Use `pi_home: /config` there, so `gh`/`git` logins made in the app's
-terminal are the ones Pi commands use. Adjust the paths if yours differ.
+configuration reference). Set the add-on's `user_home` option — its `/config/home` is bind-mounted
+onto `/home/<user>` there — and omit `pi_home`, so it defaults to `dirname(desktop_path)`: the
+`gh`/`git` logins made in the app's terminal are then the ones Pi commands use. Adjust the paths if yours differ.
 
 The mounts that hold `desktop_path`'s parent and `mirror_dir` must not be shared, or overlays
 would leak out of the command's namespace. sleepwalk checks this at start. A container's root
@@ -244,8 +246,9 @@ The rest of this README is the detailed design, for the curious and for contribu
    `-o ServerAliveInterval=5 -o ServerAliveCountMax=2`, every SSH command prefixed with
    `inhibit-exec --` so logind holds an `idle` block inhibitor for the entire process tree (`nohup`
    jobs included), and `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` cleared for every command (`env -u`
-   in front of the remote command, an `unset` in the command wrapper and the snapshot bootstrap) so
-   CLIs like `agy` don't switch to remote behaviour. Before each command (under a lock) a cheap `true` runs over SSH; on exit 255 or
+   in front of the remote command — the snapshot bootstrap rides the same command, keeping them
+   out of the snapshot — so CLIs like `agy` don't switch to remote behaviour. Before each command
+   (under a lock) a cheap `true` runs over SSH; on exit 255 or
    timeout, stale ControlMaster sockets are unlinked and, if the SSH port is closed, WoL runs. The
    command itself runs once and is never re-run.
    - **Pi→desktop barrier:** before the first desktop command, after any reconnect and after a failed barrier, wait until
@@ -279,7 +282,11 @@ The rest of this README is the detailed design, for the curious and for contribu
   switch.
 - **The stubs are accident-proofing, not a sandbox.** Absolute paths (`/usr/bin/python3`,
   `env PATH=/usr/bin …`) run anything in the container, and the command is (userns-)root in its
-  own mount namespace, so it could also unmount or remount the read-only mirror.
+  own mount namespace, so it could also unmount or remount the read-only mirror. Pi commands run
+  as root, so the memory cgroup is accident-proofing in the same way: its files are writable and a
+  command could raise its own `memory.max` or edit the container's other cgroup files. Stubbed
+  names still answer probes: `command -v gcc` finds the stub and exits 0 — only running one wakes
+  the desktop.
 - **Hermes write guards** (`_stale_overwrite_blocker`) stat the Pi, where `desktop_path` is an
   empty mount point between commands, so they are a no-op for this backend.
 
@@ -302,10 +309,10 @@ name through `PATH` trips the wake. (`ld*` is deliberately not a pattern — the
 keeps working.) An invalid pattern fails environment creation with a clear error.
 
 **Memory limit.** Every Pi command runs in its own cgroup under `cgroup` with `memory.max =
-memory_max` and no swap; an OOM kill recorded there trips the wake. `memory_max: 0` (or empty)
-disables the limit. If `memory_max` is set but the cgroup is missing or not writable, environment
-creation fails with a clear error — the HA add-on prepares it; outside HA, set it up yourself or
-set `memory_max: 0`.
+memory_max` and no swap; an OOM kill recorded there trips the wake. `memory_max: 0` disables the
+limit. If `memory_max` is set but the cgroup is missing, not writable, or does not enable the
+memory controller for its children (`cgroup.subtree_control`), environment creation fails with a
+clear error — the HA add-on prepares it; outside HA, set it up yourself or set `memory_max: 0`.
 
 ## Tests
 

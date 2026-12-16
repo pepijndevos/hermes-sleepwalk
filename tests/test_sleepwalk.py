@@ -568,6 +568,43 @@ class TestSleepwalk(_Base):
         res = env.execute("true", bounded_capture=True)
         self.assertNotIn("[PC", res["output"])
 
+    def test_a_file_tool_switch_does_not_eat_the_note(self):
+        # Review 2: a file tool calls execute without bounded_capture; when it switches the
+        # session the note must survive it and surface on the next foreground terminal command,
+        # exactly once.
+        from tools.file_tools import write_file_tool
+        from tools.terminal_tool import terminal_tool
+
+        tid = "sw-file-note"
+        write_file_tool(str(self.desktop / "first.txt"), "on-the-pi\n", task_id=tid)  # env born on the Pi
+        self._open_port()  # the desktop wakes: the next file tool call switches without WoL
+        res = json.loads(write_file_tool(str(self.desktop / "second.txt"), "on-the-desktop\n", task_id=tid))
+        self.assertIsNone(res.get("error"), res)
+        env = self._active_env(tid)
+        self.assertIsInstance(env, PiEnvironment)
+        self.assertIsNotNone(env._desktop)  # the file tool switched the session
+        self.assertTrue((self.desktop / "second.txt").is_file())
+        self.assertFalse((self.mirror / "second.txt").exists())  # written on the desktop, not committed
+        t = json.loads(terminal_tool(command="cat second.txt", task_id=tid))
+        self.assertEqual(t["exit_code"], 0, t)
+        self.assertTrue(t["output"].startswith("[PC awoken, files synced, session continues on PC]\n"), t)
+        t = json.loads(terminal_tool(command="true", task_id=tid))
+        self.assertNotIn("[PC", t["output"])
+
+    def test_concurrent_switches_announce_the_note_once(self):
+        # Review 2: the note used to be checked before the switch's lock, so two concurrent
+        # commands could both announce it. It is set and consumed under the lock: exactly once.
+        self._set_wol(delay=0.3)
+        env = self._new_pi_env()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(env.execute, f"no_such_{n}_999", bounded_capture=True)
+                       for n in ("one", "two")]
+            results = [f.result() for f in futures]
+        self.assertEqual(sum("[PC awoken" in r["output"] for r in results), 1)
+        self.assertEqual(self._wol_count(), 1)
+        for r in results:
+            self.assertEqual(r["returncode"], 127, r)  # both ran to completion, on the desktop
+
     def test_hand_back_to_the_pi_is_announced_once(self):
         env = self._new_pi_env()
         env.execute("no_such_tool_xyz")  # onto the desktop
@@ -601,6 +638,13 @@ class TestSleepwalk(_Base):
         os.environ["SLEEPWALK_CGROUP"] = str(self.root / "no-such-cgroup")
         with self.assertRaisesRegex(EnvironmentConnectionError, "memory cgroup"):
             self._new_pi_env()
+        # A plain directory is no cgroup: only a subtree_control that enables memory for the
+        # per-command children would make the limits real.
+        plain = self.root / "plain-dir"
+        plain.mkdir()
+        os.environ["SLEEPWALK_CGROUP"] = str(plain)
+        with self.assertRaisesRegex(EnvironmentConnectionError, "memory controller"):
+            self._new_pi_env()
         os.environ["SLEEPWALK_MEMORY_MAX"] = "0"  # disables: no cgroup needed, and the note adapts
         env = self._new_pi_env()
         self.assertTrue(env.execute("true", bounded_capture=True)["output"].startswith(
@@ -613,12 +657,22 @@ class TestSleepwalk(_Base):
         os.environ["SLEEPWALK_CGROUP"] = str(cg)
         os.environ["SLEEPWALK_MEMORY_MAX"] = "100M"
         env = self._new_pi_env()
+        # `ld*` is deliberately not a stub pattern: the loader keeps working under the limit.
+        stub_dir = env._work_root / "bin"
+        for name in ("ldd", "ld.so"):
+            self.assertFalse((stub_dir / name).exists(), name)
         res = env.execute("python3 -c 'x=bytearray(300*2**20); print(\"allocated\")'")
         # OOM-killed on the Pi (the memory.events counter, not the exit code: the shell around the
         # killed child may exit 0) -> rerun on the desktop, where the allocation succeeds.
         self.assertEqual(self._wol_count(), 1)
         self.assertEqual(res["returncode"], 0, res)
         self.assertIn("allocated", res["output"])
+        # The exit-0 case: `; true` makes the shell exit 0 even though its child was OOM-killed;
+        # the counter still trips the wake. A fresh env: the session has to run on the Pi first.
+        env2 = self._new_pi_env(fresh_port=True)
+        res = env2.execute("python3 -c 'x=bytearray(300*2**20)'; true")
+        self.assertEqual(self._wol_count(), 2)
+        self.assertEqual(res["returncode"], 0, res)
 
     def test_interrupted_pi_command_rolls_back_without_switch(self):
         from tools.interrupt import set_interrupt
