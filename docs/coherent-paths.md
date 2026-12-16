@@ -1,6 +1,6 @@
 # Coherent Paths for `hermes-sleepwalk`
 
-**Status:** Design only (no implementation yet).
+**Status:** Implemented (plugin side).
 **Goal:** Make Pi-phase paths identical to desktop paths — overlay mounted directly at `desktop_path` (`/home/<user>/code`, no symlink, no `/mnt` detour) and persistent `HOME=/home/<user>` on the Pi — so Hermes's host-side file-tool resolution produces the exact paths the desktop uses, with **zero Hermes core changes** and no skill workarounds.
 
 ---

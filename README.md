@@ -30,8 +30,9 @@ commands run.
 2. On the Pi, each command runs in a private overlay over the synced workspace. When it
    finishes, its file changes are written back into the Syncthing folder and synced to the
    desktop the next time it's awake.
-3. The first command the Pi can't run (exit 127, "command not found") throws away its own
-   changes, wakes the desktop and runs again there.
+3. The first command the Pi can't run — a denied tool (`gcc`, `make`, `cargo`, …), a missing
+   command (exit 127), exit 126, or an OOM kill — throws away its own changes, wakes the desktop
+   and runs again there.
 4. If the desktop later suspends mid-session, the next command finds it asleep and hands the
    session back to the Pi instead of waking it — but only for work the Pi can do. A command the
    Pi can't run, a background job, work whose directory is outside the synced workspace, or a
@@ -41,8 +42,9 @@ commands run.
 A session left idle for longer than Hermes' terminal lifetime (five minutes by default) is rebuilt
 on its next command, so the phase is re-decided from scratch after any idle gap.
 
-The Pi only gets a small allowlist of programs (shell basics, coreutils, `rg`, `git`, `gh`,
-`jq`, …), so nothing accidentally builds aarch64 artefacts into your tree.
+The Pi refuses the toolchain that would build on it (`gcc*`, `make`, `cargo`, …) with stubs:
+running one, or letting another program run it, wakes the desktop instead of putting aarch64
+artefacts into your tree.
 
 ## Setup
 
@@ -74,9 +76,6 @@ the synced copy at `/srv/code`. Replace these with your own paths and names.
   (e.g. `~/.local/bin/`). It is a `uv run --script` file, so the desktop needs
   [uv](https://docs.astral.sh/uv/). `inhibit-exec -- sleep 60 & systemd-inhibit --list` should
   list an `idle` block.
-- **Reverse path (optional).** Tools on the Pi sometimes print real paths such as
-  `/mnt/sleepwalk/code/...`. `sudo mkdir -p /mnt/sleepwalk && sudo ln -s ~/code
-  /mnt/sleepwalk/code` makes those paths work on the desktop too.
 
 ### 2. Syncthing
 
@@ -113,7 +112,6 @@ plugins:
       settings:
         desktop_path: /home/me/code           # the workspace on the desktop
         mirror_dir: /srv/code                 # Syncthing's copy of it on the Pi
-        overlay_mount: /mnt/sleepwalk/code    # scratch mount point, must be under /mnt
         work_dir: /srv/.sleepwalk             # overlay scratch space: not on overlayfs, not synced
         pi_home: /srv/pi-home                 # HOME for Pi commands: persistent, not synced
         ssh_host: desktop
@@ -146,8 +144,8 @@ HOME=/srv/pi-home git config --global user.name "Your Name"
 HOME=/srv/pi-home git config --global user.email you@example.com
 ```
 
-`ssh` isn't on the Pi's allowlist (a command that wakes things up should run on the desktop).
-To push to ssh remotes from the Pi, give only git an explicit ssh command:
+Stubs only deny the names listed under `stubs`; everything else on the Pi's `PATH` runs there.
+To push to ssh remotes from the Pi, give git an explicit ssh command:
 
 ```sh
 HOME=/srv/pi-home git config --global core.sshCommand \
@@ -166,18 +164,17 @@ as `cargo --version`. The desktop should wake up, and `uname -m` now says `x86_6
 
 ### Running Hermes in a container (Home Assistant)
 
-The Pi side mounts an overlay per command. In a container that needs root, `CAP_SYS_ADMIN` and
-an AppArmor profile that allows exactly those mounts: an overlay onto `overlay_mount` under
-`/mnt`, a bind of `mirror_dir` onto itself and that bind's read-only remount. Nothing else. The
-`sleepwalk` branch of the Home Assistant app
+The Pi side mounts an overlay per command directly onto `desktop_path`. In a container that needs
+root, `CAP_SYS_ADMIN` and an AppArmor profile that allows exactly those mounts: an overlay onto
+`desktop_path`, a bind of `mirror_dir` onto itself and that bind's read-only remount. Nothing
+else. The `sleepwalk` branch of the Home Assistant app
 [hermes-ha-addon](https://github.com/pepijndevos/hermes-ha-addon/tree/sleepwalk) ships such a
-profile (`hermes_agent/apparmor.txt`). It expects `overlay_mount` under `/mnt/sleepwalk/` and
-`mirror_dir` under `/media/datadisk/`, e.g. a data disk added through Home Assistant's *Local
-disk* storage (`/media/datadisk/code`, `/media/datadisk/.sleepwalk`). Adjust the paths there if
-yours differ. Use `pi_home: /config` there, so `gh`/`git` logins made in the app's terminal are
-the ones Pi commands use.
+profile (`hermes_agent/apparmor.txt`), bind-mounts the persistent home onto `desktop_path`'s
+parent, and prepares the memory cgroup Pi commands run in (`cgroup`/`memory_max`, see the
+configuration reference). Use `pi_home: /config` there, so `gh`/`git` logins made in the app's
+terminal are the ones Pi commands use. Adjust the paths if yours differ.
 
-The mounts that hold `overlay_mount`'s parent and `mirror_dir` must not be shared, or overlays
+The mounts that hold `desktop_path`'s parent and `mirror_dir` must not be shared, or overlays
 would leak out of the command's namespace. sleepwalk checks this at start. A container's root
 filesystem is private, and the Supervisor maps `/media` as `rslave`, which is fine. Without root,
 unprivileged user namespaces work too (that's how the tests run).
@@ -191,8 +188,8 @@ The rest of this README is the detailed design, for the curious and for contribu
 1. **Phase at environment creation (no persisted state):** quick TCP connect to the desktop's SSH
    port. If it answers → **Desktop phase** directly; otherwise → **Pi phase**.
 2. **Pi phase.** `uses_host_filesystem = False`, so Hermes' file tools go through `execute()` too.
-   At start the plugin creates `overlay_mount` (with parents) and makes `desktop_path` a symlink to
-   it (idempotent; if `desktop_path` exists as anything else, environment creation fails).
+   At start the plugin checks `desktop_path` is a real directory — a leftover symlink from the old
+   `/mnt` layout is refused — and mounts the per-command overlay directly onto it.
    Per command:
    - **Desktop awake?** TCP-probe the desktop's SSH port first; if it answers, switch (through the
      normal barrier, no WoL) so the Pi never edits the mirror under a live desktop.
@@ -200,23 +197,29 @@ The rest of this README is the detailed design, for the curious and for contribu
      the desktop → switch (no local run). Syncthing unreachable or erroring counts as stale.
    - **Run:** `unshare --mount --propagation unchanged --pid --fork --kill-child` (as root; the
      container's AppArmor profile refuses `private`, which changes the propagation of `/`, so the
-     plugin instead refuses to start if the mounts holding `overlay_mount`'s parent or
+     plugin instead refuses to start if the mounts holding `desktop_path` or
      `mirror_dir` are shared;
      unprivileged runs use `--map-root-user --propagation private`) mounts a plain
      overlayfs (lower = `mirror_dir`, fresh upper/work dirs under the Pi work root,
-     `redirect_dir=off,metacopy=off`) at `overlay_mount`, which `desktop_path` points to, then
-     bind-remounts `mirror_dir` read-only inside the namespace: direct writes to the mirror fail
-     with `EROFS` (no switch; only the commit, outside the namespace, writes to it). The mount is private to the command, so
+     `redirect_dir=off,metacopy=off`) directly at `desktop_path`, then bind-remounts `mirror_dir`
+     read-only inside the namespace: direct writes to the mirror fail with `EROFS` (no switch; only
+     the commit, outside the namespace, writes to it). The mount is private to the command, so
      neither the rest of the container nor Syncthing sees it; the pid namespace kills stray
-     background jobs when the command exits. `PATH` is a directory of symlinks to the allowlisted
-     system binaries (so e.g. `make`/`gcc` never put aarch64 artefacts into the tree). `HOME` is
+     background jobs when the command exits. `PATH` puts a stub dir first: every denied name
+     (`stubs`) exits 127 and records the miss, even when another program execs it through `PATH`
+     (so e.g. `make`/`gcc` never put aarch64 artefacts into the tree). `HOME` is
      `pi_home`, a container-local dir outside the synced tree. Writes outside `desktop_path` and
      `mirror_dir` (including `HOME`) simply happen in the container and are never rolled back.
-   - **Needs the desktop** (exit 127; exit 126 except the wrapper's own failed `cd`;
-     `command_not_found_handle` or a missing-command `command -v`/`type`/`hash`/`which`, which also
-     catches masked misses like `foo || true`; likewise `env`/`timeout`/`xargs` exiting 127 and
-     `find -exec`/`-execdir`/`-ok`/`-okdir` naming a program that isn't on `PATH`): the upper dir
-     is discarded and the command runs once on the desktop after the switch.
+     The command also runs in its own memory cgroup under `cgroup` with `memory.max = memory_max`
+     and no swap; an OOM kill recorded there trips the wake too.
+   - **Needs the desktop** — the not-found flag (a stubbed or missing name;
+     `command_not_found_handle`, a missing-command `command -v`/`type`/`hash`/`which`, which also
+     catches masked misses like `foo || true`, `env`/`timeout`/`xargs` exiting 127, and
+     `find -exec`/`-execdir`/`-ok`/`-okdir` naming a program that isn't on `PATH`); exit 126 (not
+     executable, wrong architecture, the wrapper's own failed `cd`) or 127; an OOM kill recorded in
+     the command's memory cgroup — the upper dir is discarded and the command runs once on the
+     desktop after the switch. The agent gets one short note per phase event (first Pi command,
+     the switch, a hand-back, a desktop-born session).
    - **Otherwise** (any other exit code, failing tests included) the upper dir is **committed**
      into `mirror_dir` under a commit lock (one commit at a time): whiteouts delete the lower
      path, opaque dirs replace the lower dir wholesale, files/symlinks/dirs are copied with mode and
@@ -238,9 +241,11 @@ The rest of this README is the detailed design, for the curious and for contribu
 3. **Switch (under a lock, once):** flush pending scans, run `wol_command`, wait for the desktop's
    SSH port (skipped when it already answers), swap in the desktop environment.
 4. **Desktop phase (SSH):** Hermes' `SSHEnvironment` with `sync_files=False`, `persistent=False`,
-   `-o ServerAliveInterval=5 -o ServerAliveCountMax=2`, and every SSH command prefixed with
+   `-o ServerAliveInterval=5 -o ServerAliveCountMax=2`, every SSH command prefixed with
    `inhibit-exec --` so logind holds an `idle` block inhibitor for the entire process tree (`nohup`
-   jobs included). Before each command (under a lock) a cheap `true` runs over SSH; on exit 255 or
+   jobs included), and `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` cleared for every command (`env -u`
+   in front of the remote command, an `unset` in the command wrapper and the snapshot bootstrap) so
+   CLIs like `agy` don't switch to remote behaviour. Before each command (under a lock) a cheap `true` runs over SSH; on exit 255 or
    timeout, stale ControlMaster sockets are unlinked and, if the SSH port is closed, WoL runs. The
    command itself runs once and is never re-run.
    - **Pi→desktop barrier:** before the first desktop command, after any reconnect and after a failed barrier, wait until
@@ -257,10 +262,6 @@ The rest of this README is the detailed design, for the curious and for contribu
   is raised to the agent. Concurrent Pi commands each have their own overlay and their commits are
   serialized, but a commit still changes the lower dir under other running overlays (overlayfs
   behaviour for those is unspecified), and a later commit overwrites an earlier one per path.
-- **Paths under `/mnt`.** Tools that resolve real paths (`pwd -P`, `realpath`, `readlink -f`,
-  compiler messages) print `/mnt/sleepwalk/code/...` on the Pi. The session cwd is mapped back to
-  `desktop_path`, but such paths can still end up in output or files; give the desktop the reverse
-  symlink `/mnt/sleepwalk/code -> ~/code` so they work there too.
 - **Special files** (fifos, sockets, devices) are not committed; Syncthing doesn't sync them either.
   Hard links are committed as separate files. File ownership is not preserved.
 - **Mirror `noexec`:** with `mirror_dir` on a `noexec` mount, executing files from the tree fails
@@ -270,32 +271,41 @@ The rest of this README is the detailed design, for the curious and for contribu
   changes; edits the desktop never announced are invisible to the Pi. Handing a session back to the
   Pi mid-session rests on the same assumption: the desktop phase's last announce has to have landed
   before it slept, or the Pi works from a mirror that is briefly behind.
-- **Missing-program detection is bash-side only.** Programs that an allowed program runs itself
-  and whose failure it reports as an ordinary error are not detected: git hooks needing
-  python/node, `git push` over ssh (no `ssh` on `PATH`), git's editor (`git commit` without `-m`),
-  and `#!/usr/bin/env X` scripts whose 127 is masked (`./x.js || true`). These end with their
-  normal error on the Pi and don't switch.
-- **The allowlist is accident-proofing, not a sandbox.** Absolute paths (`/usr/bin/python3`,
+- **Missing-program detection covers the denied names and bash-visible misses.** A stubbed name is
+  caught even when another program execs it through `PATH` (pip calling gcc, make calling cc). Not
+  caught: git hooks (they run under `sh`, without the bash hooks) whose tools are missing on the
+  Pi, git's editor (`git commit` without `-m`), and `#!/usr/bin/env X` scripts whose 127 is masked
+  (`./x.js || true`) when X isn't stubbed. These end with their normal error on the Pi and don't
+  switch.
+- **The stubs are accident-proofing, not a sandbox.** Absolute paths (`/usr/bin/python3`,
   `env PATH=/usr/bin …`) run anything in the container, and the command is (userns-)root in its
   own mount namespace, so it could also unmount or remount the read-only mirror.
-- **Hermes write guards** (`_stale_overwrite_blocker`) stat the Pi, where `desktop_path` is just an
-  empty mount point, so they are a no-op for this backend.
+- **Hermes write guards** (`_stale_overwrite_blocker`) stat the Pi, where `desktop_path` is an
+  empty mount point between commands, so they are a no-op for this backend.
 
 ## Configuration reference
 
 All keys (see `sleepwalk/plugin.yaml` for descriptions and defaults): `mirror_dir`,
-`desktop_path`, `overlay_mount`, `work_dir`, `pi_home`, `ssh_host` (`host` or `user@host`),
-`ssh_user`, `ssh_port` (22), `ssh_key`, `wol_command`, `ssh_wait_timeout` (90), `inhibit_exec`
-(`inhibit-exec`), `allowlist`, `syncthing_url`, `syncthing_api_key`, `syncthing_folder`,
-`desktop_device_id`, `sync_wait_timeout` (120).
+`desktop_path`, `work_dir`, `pi_home`, `ssh_host` (`host` or `user@host`), `ssh_user`,
+`ssh_port` (22), `ssh_key`, `wol_command`, `ssh_wait_timeout` (90), `inhibit_exec`
+(`inhibit-exec`), `stubs`, `cgroup` (`/sys/fs/cgroup/sleepwalk`), `memory_max` (`500M`),
+`syncthing_url`, `syncthing_api_key`, `syncthing_folder`, `desktop_device_id`,
+`sync_wait_timeout` (120).
 
-**Allowlist.** The default (`DEFAULT_ALLOWLIST`) is shell and process basics,
-coreutils/text tools, `rg`, `fd`, `tree`, `file`, `diff`/`patch`, `git`, `gh`,
-`jq`/`yq`/`tomlq`, `sqlite3`, checksums and `tar`/`gzip`/`xz`/`zip`. Only binaries from system
-directories are used. An entry `name=alt` exposes `name` and points it at the binary `alt` when
-`name` itself isn't installed: the default `fd=fdfind` makes Debian's `fdfind` available as
-`fd`. Names may only use `A-Za-z0-9._+[-` (not `.`/`..`), and an invalid entry fails
-environment creation with a clear error.
+**Stubs.** Space/comma-separated fnmatch patterns of command names denied on the Pi; the default
+denies the toolchain that would build aarch64 artefacts into your tree: `gcc*`, `g++*`,
+`c89-gcc`, `c99-gcc`, `cc`, `c++`, `cpp*`, `*-linux-gnu-*`, `as`, `ld`, `ld.bfd`, `ld.gold`,
+`make`, `gmake`, `cmake`, `ninja`, `cargo`, `rustc`, `go`. Glob patterns are expanded against the
+names the Pi's `PATH` actually holds; literal names are stubbed even when absent — cheap and
+future-proof. Each stub exits 127 and records the miss, so even a subprocess that execs a denied
+name through `PATH` trips the wake. (`ld*` is deliberately not a pattern — the loader `ldd`/`ld.so`
+keeps working.) An invalid pattern fails environment creation with a clear error.
+
+**Memory limit.** Every Pi command runs in its own cgroup under `cgroup` with `memory.max =
+memory_max` and no swap; an OOM kill recorded there trips the wake. `memory_max: 0` (or empty)
+disables the limit. If `memory_max` is set but the cgroup is missing or not writable, environment
+creation fails with a clear error — the HA add-on prepares it; outside HA, set it up yourself or
+set `memory_max: 0`.
 
 ## Tests
 
@@ -315,7 +325,8 @@ scans propagate commits) for the barrier tests. Other tests use a tiny real HTTP
 - Non-public / protected Hermes internals:
   - `ProcessRegistry.spawn_via_env` command shape (`nohup ... hermes_bg_`) to detect
     `background=true` — **most fragile** (a format change silently breaks immediate switching).
-  - `SSHEnvironment._build_ssh_command` (inject `ServerAlive*` options and `inhibit-exec --`)
+  - `SSHEnvironment._build_ssh_command` (inject `ServerAlive*` options, `env -u` for the SSH
+    session vars and `inhibit-exec --`)
   - `SSHEnvironment._run_ssh` (pre-command `true` health check)
   - `BaseEnvironment._before_execute` (hook for that check and the sync barrier)
   - `SSHEnvironment._control_sockets` (unlink stale ControlMaster sockets when the check fails)
@@ -323,10 +334,9 @@ scans propagate commits) for the barrier tests. Other tests use a tiny real HTTP
     so a stale `cleanup()` (explicit or from `__del__`) can never close a successor's master
   - `tools.environments.base_output._popen_bash` (spawn `unshare` with Hermes' async stdin piping)
   - `BaseEnvironment._wait_for_process` (decide switch/commit and clean up overlay dirs; marked
-    "not overridden" in Hermes; an exception raised there must propagate out of `execute()`), `BaseEnvironment._cwd_marker` (tell the wrapper's failed `cd`
-    apart from a command's exit 126), the `execute()` `yield_handler` kwarg (dropped in Pi phase)
-  - `BaseEnvironment._parse_cwd_marker` (map `pwd -P` cwds under `overlay_mount` back to
-    `desktop_path`)
+    "not overridden" in Hermes; an exception raised there must propagate out of `execute()`), the
+    `execute()` `yield_handler` kwarg (dropped in Pi phase) and `bounded_capture` kwarg (the phase
+    notes ride on terminal-tool commands only; file-op probes parse a clean output)
   - `BaseEnvironment._run_bash` and `get_temp_dir` (documented subclass hooks)
   - `tools.environments.ssh.SSHEnvironment` (subclassed for desktop execution)
   - `tools.environments.base.EnvironmentConnectionError` (wake, barrier and commit failures)
