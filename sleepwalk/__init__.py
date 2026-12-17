@@ -92,16 +92,17 @@ class _NeedsDesktop(Exception):
     """A Pi command missed a tool: its changes are discarded and it runs on the desktop instead."""
 
 
-class _DesktopAsleep(Exception):
-    """The desktop slept mid-session; the PiEnvironment owning it may take the command back.
-
-    Carries the desktop that raised it: by the time the catch runs, another command may have
-    switched to a new desktop, and only the desktop that actually slept may be detached.
-    """
-
-    def __init__(self, desktop: "DesktopEnvironment") -> None:
-        super().__init__(desktop)
-        self.desktop = desktop
+# One Hermes process on the Pi is the only writer of Pi commits, so this state is shared by every
+# session (docs/stateless-routing.md). _lock also serialises commits: a PC command takes it to bump
+# _pc_runs, which waits out a commit in flight so the barrier flushes its paths.
+_lock = threading.Lock()
+_wake_lock = threading.Lock()
+_pi_commits = 0  # Pi commands that changed the mirror
+_pc_runs = 0  # PC commands started; a Pi command spawned before a bump is not committed
+_confirmed: tuple[str, int] | None = None  # (PC token, _pi_commits) the last barrier saw
+_unscanned: set[str] = set()  # committed mirror paths not yet announced to Syncthing
+# Changes on every PC reboot and every resume: a PC that slept may have missed what the Pi wrote.
+_PROBE = "cat /proc/sys/kernel/random/boot_id /sys/power/suspend_stats/success"
 
 
 def _shared_mount(path: str) -> bool:
@@ -151,20 +152,22 @@ def _ssh_up(cfg: dict[str, Any], timeout: float = 0.5) -> bool:
 def _ensure_awake(cfg: dict[str, Any], task_id: str, why: str) -> bool:
     """Wake the desktop unless its SSH port already answers; returns whether it had to.
     Every wake is logged with the session and the reason: a PC that wakes for no visible
-    reason is otherwise impossible to trace back."""
-    if _ssh_up(cfg):
-        return False
-    logger.info("sleepwalk: waking the desktop for task %s: %s", task_id or "?", why)
-    if cfg["wol_command"]:
-        res = subprocess.run(cfg["wol_command"], shell=True, capture_output=True, text=True, timeout=30)
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout).strip() or res.returncode
-            raise EnvironmentConnectionError(f"WoL failed: {detail}")
-    deadline = time.monotonic() + max(1, cfg["ssh_wait_timeout"])
-    while (left := deadline - time.monotonic()) > 0:
-        if _ssh_up(cfg, min(1.0, max(0.1, left))):
-            return True
-        time.sleep(0.2)
+    reason is otherwise impossible to trace back. One wake at a time: a concurrent caller waits
+    and then finds the port up."""
+    with _wake_lock:
+        if _ssh_up(cfg):
+            return False
+        logger.info("sleepwalk: waking the desktop for task %s: %s", task_id or "?", why)
+        if cfg["wol_command"]:
+            res = subprocess.run(cfg["wol_command"], shell=True, capture_output=True, text=True, timeout=30)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip() or res.returncode
+                raise EnvironmentConnectionError(f"WoL failed: {detail}")
+        deadline = time.monotonic() + max(1, cfg["ssh_wait_timeout"])
+        while (left := deadline - time.monotonic()) > 0:
+            if _ssh_up(cfg, min(1.0, max(0.1, left))):
+                return True
+            time.sleep(0.2)
     raise EnvironmentConnectionError(
         f"SSH {cfg['ssh_host']}:{cfg['ssh_port']} unreachable after {cfg['ssh_wait_timeout']}s"
     )
@@ -299,43 +302,35 @@ def _commit(upper: str, lower: str, changed: list[str]) -> None:
                     _remove(tmp)  # gone already unless something failed
 
 
+def _scan(cfg: dict[str, Any]) -> str:
+    """Announce committed mirror paths not yet scanned to Syncthing; returns the error."""
+    with _lock:
+        subs = sorted(_unscanned)
+    try:
+        for i in range(0, len(subs), 50):
+            _syncthing(cfg, "/rest/db/scan", "POST", timeout=600, sub=subs[i:i + 50])
+    except OSError as e:
+        return f"Syncthing scan failed ({e})"
+    with _lock:
+        _unscanned.difference_update(subs)
+    return ""
+
+
 class DesktopEnvironment(SSHEnvironment):
+    """The PC side of a session: built on its first PC command, reused for the session's life."""
+
     # sshd exports these into every login session, and CLIs like agy switch to remote behaviour
     # (dropping the keyring) when they see them. They are cleared for every desktop command:
     # `env -u` in front of the remote command — before inhibit-exec and the login profile run —
     # and the snapshot bootstrap rides the same command, so they never enter the snapshot either.
     _SSH_SESSION_VARS = "SSH_CONNECTION SSH_CLIENT SSH_TTY"
 
-    def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int, fall_back: bool = False,
-                 task_id: str = "") -> None:
+    def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int) -> None:
         self._cfg = cfg
-        self._task_id = task_id
-        self._wake_lock = threading.Lock()
-        self._synced = False
-        # Set only by PiEnvironment._switch: its owner may take the session back when we sleep, so a
-        # dead desktop is reported instead of woken. A standalone one must still wake.
-        self._fall_back = fall_back
-        # Only a standalone desktop (born with the desktop awake) tells the agent so; a desktop the
-        # Pi session switched to is announced by PiEnvironment._run_desktop instead.
-        self._note: str | None = None if fall_back else "[PC awake, running on the PC]"
-        # probe_only gives this instance its own ControlPath (upstream's probe mechanism), so its
-        # cleanup() — explicit, or from __del__ once the session has moved on — can only ever close
-        # its own sockets, never the master a successor desktop shares at the deterministic
-        # user@host:port path; the socket path is set before _establish_connection() runs, so that
-        # effect is unaffected by the snapshot restored below. The other probe_only effects are
-        # moot: sync_files is already off, and the early return also skips init_session() — so a
-        # detachable desktop's snapshot is restored explicitly right after construction (one extra
-        # SSH round-trip on the switch, as before probe_only), keeping shell parity with a
-        # standalone desktop, whose commands source the snapshot instead of running under
-        # `bash -l -c` per command. A standalone desktop keeps the shared path: it is never
-        # detached mid-session, so its cleanup at session end is the intended master release.
         super().__init__(
             host=cfg["ssh_host"], user=cfg["ssh_user"], cwd=cwd, timeout=timeout,
             port=cfg["ssh_port"], key_path=cfg["ssh_key"], sync_files=False, persistent=False,
-            probe_only=fall_back,
         )
-        if fall_back:
-            self.init_session()
 
     def _build_ssh_command(self, extra_args=None, send_env=()):
         keepalive = ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
@@ -344,49 +339,22 @@ class DesktopEnvironment(SSHEnvironment):
         return [*cmd, "env", *[a for n in names for a in ("-u", n)],
                 shlex.quote(self._cfg["inhibit_exec"]), "--"]
 
-    def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
-        res = super().execute(command, cwd=cwd, **kwargs)
-        # Only the terminal tool sets bounded_capture; file-op probes must not see the note,
-        # their sentinel parsing needs a clean output.
-        if self._note and kwargs.get("bounded_capture"):
-            res["output"] = self._note + "\n" + res["output"]
-            self._note = None
-        return res
-
-    def _before_execute(self) -> None:
-        with self._wake_lock:
-            try:
-                dead = self._run_ssh("true", timeout=15).returncode == 255
-            except subprocess.TimeoutExpired:
-                dead = True
-            if dead:
-                self._synced = False  # a failed barrier is retried before every later command
-                for sock in self._control_sockets():
-                    with contextlib.suppress(OSError):
-                        sock.unlink()
-                # Both probes must agree before calling it asleep: the SSH one above and a fresh TCP
-                # one, so a transient blip does not hand the session back to a desktop that is awake.
-                if self._fall_back and not _ssh_up(self._cfg):
-                    raise _DesktopAsleep(self)
-                if _ensure_awake(self._cfg, self._task_id, "the PC fell asleep under a PC-born session"):
-                    self._note = "[PC was asleep, woken to run this]"
-            if not self._synced:
-                _wait_desktop_synced(self._cfg)
-                self._synced = True
+    def probe(self) -> str | None:
+        """The PC's token, or None when the connection is dead; its stale ControlMaster
+        sockets are removed then, so the next ssh connects afresh."""
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            res = self._run_ssh(_PROBE, timeout=15)
+            if res.returncode != 255:
+                return res.stdout
+        for sock in self._control_sockets():
+            with contextlib.suppress(OSError):
+                sock.unlink()
+        return None
 
 
-class PiEnvironment(BaseEnvironment):
-    """Runs commands on the Pi over the Syncthing mirror, delegating to the desktop when one needs it.
-
-    Phase state lives in two places and nowhere else: ``_desktop`` (None = on the Pi, set = on the
-    desktop) and ``_gen``, bumped on every transition. The legal transitions are Pi -> Desktop
-    (``_switch``, waking via WoL) and Desktop -> Pi (``_detach_desktop``, once the desktop is found
-    asleep and the command can run here). Detach is identity-checked: a command that found the
-    desktop asleep never clears a successor another command already switched to. ``_gen`` is not
-    redundant with ``_desktop``: that cannot tell "never left the Pi" from "left and came back",
-    and a command spawned before a transition must not commit its overlay afterwards, or it
-    overwrites what the other phase wrote.
-    """
+class SleepwalkEnvironment(BaseEnvironment):
+    """Picks a machine per command: the PC when its SSH port answers, else the Pi over an overlay
+    on the Syncthing mirror, waking the PC only for a command the Pi cannot run."""
 
     cleanup_stops_processes = False
 
@@ -394,10 +362,9 @@ class PiEnvironment(BaseEnvironment):
         self._cfg = cfg
         self._task_id = task_id
         self._desktop: DesktopEnvironment | None = None
-        self._lock = threading.RLock()
-        self._commit_lock = threading.Lock()  # concurrent commands: one commit at a time
-        self._unscanned: set[str] = set()
-        self._gen = 0  # bumped on every phase transition; see the class docstring
+        self._lock = threading.Lock()
+        self._ran_on = ""  # "pi" or "pc": where this session's last command ran
+        self._note: str | None = None
 
         # The overlay mounts directly at desktop_path — the desktop's real path — so Pi commands see
         # the desktop's paths (docs/coherent-paths.md). A leftover pre-migration symlink is refused
@@ -466,9 +433,6 @@ class PiEnvironment(BaseEnvironment):
             "HOME": home, "TMPDIR": self.get_temp_dir(),
             "LANG": os.environ.get("LANG", "C.UTF-8"), "BASH_ENV": str(env_sh),
         }
-        self._note = (
-            f"[PC unavailable, running on the Pi; exit 126/127/137 (OOM at {self._memory_max}) wakes it]"
-            if self._memory_max else "[PC unavailable, running on the Pi; exit 126/127 wakes it]")
 
     def _install_stubs(self, bin_dir: Path, patterns: list[str]) -> None:
         """Symlink one stub executable per denied name into *bin_dir*, which comes first on PATH.
@@ -505,12 +469,8 @@ class PiEnvironment(BaseEnvironment):
             f"lowerdir={mirror},upperdir={upper},workdir={work},{self._overlay_opts}",
             self._cfg["desktop_path"], mirror, cmd_string, str(cg) if cg else "",
         ]
-        # Capture the generation before the spawn: a transition landing between here and the
-        # stamp would record the post-transition generation, and a command whose overlay
-        # predates the transition could then commit over what the other phase wrote.
-        # Plain read: the int attribute read is atomic, and the lock would only make this command
-        # wait behind _switch's whole wake wait or _scan's Syncthing calls.
-        gen = self._gen
+        # Read before the spawn: a PC command starting after this point makes the commit refuse.
+        runs = _pc_runs
         try:
             proc = _popen_bash(argv, stdin_data, env={**self._env, "_SW_CNF": str(cmd_dir / "cnf")})
         except OSError:
@@ -519,7 +479,7 @@ class PiEnvironment(BaseEnvironment):
                     cg.rmdir()
             raise
         proc._sw_dir = cmd_dir
-        proc._sw_gen = gen
+        proc._sw_runs = runs
         proc._sw_cg = cg
         return proc
 
@@ -541,6 +501,7 @@ class PiEnvironment(BaseEnvironment):
         return cg
 
     def _wait_for_process(self, proc, *args, **kwargs) -> dict:
+        global _pi_commits
         try:
             res = super()._wait_for_process(proc, *args, **kwargs)
             with contextlib.suppress(subprocess.TimeoutExpired):
@@ -555,9 +516,10 @@ class PiEnvironment(BaseEnvironment):
             if (proc._sw_dir / "cnf").is_file() or rc in (126, 127):
                 raise _NeedsDesktop
             changed: list[str] = []
-            with self._commit_lock:  # _switch takes it too: no commit once the session is on the desktop
-                if self._gen != proc._sw_gen or self._desktop is not None or _ssh_up(self._cfg):
-                    res["output"] += ("\n[sleepwalk: the session moved to the desktop while this ran; "
+            with _lock:
+                # The PC ran a command meanwhile, or is up now: what it writes may be under our overlay.
+                if _pc_runs != proc._sw_runs or _ssh_up(self._cfg):
+                    res["output"] += ("\n[sleepwalk: the desktop was in use while this ran; "
                                       "its file changes were discarded — rerun it]")
                     return res
                 error = None
@@ -566,15 +528,15 @@ class PiEnvironment(BaseEnvironment):
                 except OSError as e:
                     error = e
                 finally:
-                    with self._lock:  # queued for the next scan, which a concurrent _switch flushes
-                        self._unscanned.update(os.path.relpath(p, self._cfg["mirror_dir"]) for p in changed)
+                    _unscanned.update(os.path.relpath(p, self._cfg["mirror_dir"]) for p in changed)
+                    _pi_commits += bool(changed)
             if error:
-                scan_error = self._scan()
+                scan_error = _scan(self._cfg)
                 raise EnvironmentConnectionError(
                     f"Committing Pi changes to {self._cfg['mirror_dir']} failed ({error}); the command ran, but only "
                     f"some of its changes reached the mirror (each path is old or new){scan_error and '; ' + scan_error}"
                 ) from error
-            if changed and (scan_error := self._scan()):
+            if changed and (scan_error := _scan(self._cfg)):
                 res["output"] += f"\n[sleepwalk: {scan_error}; retried before the next command]"
             return res
         finally:
@@ -610,22 +572,8 @@ class PiEnvironment(BaseEnvironment):
             time.sleep(0.1)
         logger.warning("sleepwalk: memory cgroup %s outlived its command; left behind", cg)
 
-    def _scan(self) -> str:
-        """Announce committed mirror paths not yet scanned to Syncthing; returns the error."""
-        with self._lock:
-            subs = sorted(self._unscanned)
-            try:
-                for i in range(0, len(subs), 50):
-                    _syncthing(self._cfg, "/rest/db/scan", "POST", timeout=600, sub=subs[i:i + 50])
-            except OSError as e:
-                return f"Syncthing scan failed ({e})"
-            self._unscanned.clear()
-            return ""
-
     def _why_not_pi(self) -> str:
-        if _ssh_up(self._cfg):
-            return "desktop is awake"  # never edit under a live desktop
-        if scan_error := self._scan():
+        if scan_error := _scan(self._cfg):
             return scan_error
         try:
             need = _syncthing(self._cfg, "/rest/db/status")["needTotalItems"]
@@ -633,107 +581,76 @@ class PiEnvironment(BaseEnvironment):
             return f"Syncthing API unusable: {e}"
         return f"mirror still needs {need} items" if need else ""
 
-    def _switch(self, why: str) -> DesktopEnvironment:
-        # Lock order: _commit_lock, then _lock. Waits for an in-flight commit (its paths are then scanned
-        # below); commits that finish later are discarded.
-        with self._commit_lock, self._lock:
-            if self._desktop is None:
-                if scan_error := self._scan():
-                    raise EnvironmentConnectionError(f"{scan_error}; not switching to a stale desktop")
-                woke = _ensure_awake(self._cfg, self._task_id, why)
-                self._desktop = DesktopEnvironment(
-                    self._cfg, cwd=self.cwd, timeout=self.timeout, fall_back=True, task_id=self._task_id)
-                self._gen += 1
-                # Voids the Pi-phase note. Says who woke the PC: when it was up already, someone else did.
-                self._note = ("[PC awoken, files synced, session continues on PC]" if woke
-                              else "[PC awake, files synced, session continues on PC]")
-            return self._desktop
-
-    def _detach_desktop(self, desktop: DesktopEnvironment) -> None:
-        """Hand the session back to the Pi after *desktop* — the one that raised `_DesktopAsleep` — slept.
-
-        Identity-checked: by now another command may have switched to a new desktop, and clearing
-        that one would tear down a session in use. No `cleanup()` call here, and none needed: the
-        retired desktop was built with its own ControlPath (`probe_only`), so its `cleanup()` —
-        whether called or later run by `__del__` when this command's handler drops the last
-        reference — iterates only its own socket family, which it unlinked when it declared itself
-        asleep. It can never name the shared `user@host:port` socket a successor rides, so the
-        `ssh -O exit` it sends can only ever hit sockets no other session uses.
-        """
-        with self._commit_lock, self._lock:
-            if self._desktop is not desktop:
-                return  # a successor is serving other commands already; leave it and _gen alone
-            self._desktop = None
-            self._gen += 1  # a command spawned before this must not commit after it
-            self._note = "[PC asleep, back on the Pi]"
-
-    def _take_note(self, kwargs: dict[str, Any]) -> str | None:
-        """The pending phase note, taken exactly once under the lock — only terminal-tool commands
-        (bounded_capture) see it; file-op probes parse a clean output."""
-        with self._lock:
-            if kwargs.get("bounded_capture") and self._note:
-                note, self._note = self._note, None
-                return note
-            return None
-
-    def _can_return_cwd(self, cwd: str) -> bool:
-        """Whether the session (and this command's) cwd can run on the Pi: both must normalise under
-        `desktop_path` and exist in `mirror_dir`. Checked on the reverse transition only — in the Pi
-        phase a cwd missing from the mirror legitimately fails its `cd` (exit 126) and wakes, which
-        is the existing behaviour. Refusing leaves `self.cwd` untouched; `_switch` hands it on.
-        """
-        desktop, mirror = self._cfg["desktop_path"], self._cfg["mirror_dir"]
-        for path in (self.cwd, cwd or self.cwd):
-            p = os.path.normpath(path)
-            if not os.path.isabs(p) or not Path(p).is_relative_to(desktop):
-                return False
-            if not os.path.isdir(os.path.join(mirror, os.path.relpath(p, desktop))):
-                return False
-        return True
-
     def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
-        returning = False
-        if self._desktop is not None:
-            try:
-                return self._run_desktop(command, cwd, **kwargs)
-            except _DesktopAsleep as asleep:
-                self._detach_desktop(asleep.desktop)  # fall through: the Pi decides whether it can take this command
-                returning = self._desktop is None  # another command may have switched to a new desktop already
-        # The cwd guard belongs to the reverse transition only: a desktop-phase `cd /tmp` carries over
-        # into self.cwd, and on the Pi that directory is the Pi's real filesystem, outside the overlay.
-        reason = ""  # stays empty only when another command already switched the session
-        if self._desktop is None:
-            if _BG_RE.search(command):
-                reason = "background command"
-            elif returning and not self._can_return_cwd(cwd):
-                reason = "cwd outside the mirror"
-            elif not (reason := self._why_not_pi()):
+        res = self._run_pc(command, cwd, kwargs) if _ssh_up(self._cfg) else None
+        woke = False
+        if res is None:
+            why = "background command" if _BG_RE.search(command) else self._why_not_pi()
+            if not why:
                 try:
                     # A command handed to the background mid-run could not be committed: keep it foreground.
                     res = super().execute(command, cwd=cwd, **{**kwargs, "yield_handler": None})
-                    if note := self._take_note(kwargs):
-                        res["output"] = note + "\n" + res["output"]
-                    return res
+                    return self._with_note(res, "pi", kwargs)
                 except _NeedsDesktop:
-                    reason = "command needs the desktop"
-            logger.info("sleepwalk: switching to desktop: %s", reason)
-        try:
-            return self._run_desktop(command, cwd, reason, **kwargs)
-        except _DesktopAsleep as asleep:
-            # The desktop the session just switched to failed both probes: it went back to sleep
-            # mid-handshake. That is a flap, not a sleep the Pi can take back — say so plainly
-            # instead of letting the private exception reach Hermes.
-            self._detach_desktop(asleep.desktop)
-            raise EnvironmentConnectionError(
-                "the desktop went back to sleep while the session switched to it; rerun the command"
-            )
+                    why = "command needs the desktop"
+            woke = _ensure_awake(self._cfg, self._task_id, why)
+            res = self._run_pc(command, cwd, kwargs)
+            if res is None:
+                raise EnvironmentConnectionError("the desktop went back to sleep right after waking; rerun the command")
+        return self._with_note(res, "pc", kwargs, woke)
 
-    def _run_desktop(self, command: str, cwd: str, why: str = "", **kwargs: Any) -> dict:
-        desktop = self._switch(why)
-        res = desktop.execute(command, cwd=cwd or self.cwd, **kwargs)
+    def _run_pc(self, command: str, cwd: str, kwargs: dict[str, Any]) -> dict | None:
+        """Run on the PC after the barrier when one is due; None when the PC turned out asleep."""
+        global _pc_runs, _confirmed
+        token = self._probe()
+        if token is None:
+            return None
+        with _lock:  # waits for a commit in flight, so the scan below includes its paths
+            _pc_runs += 1
+            seen = (token, _pi_commits)
+        if seen != _confirmed:
+            if scan_error := _scan(self._cfg):
+                raise EnvironmentConnectionError(f"{scan_error}; not running on a stale desktop")
+            _wait_desktop_synced(self._cfg)
+            _confirmed = seen
+        # One session cwd: the PC side starts where the last command (on either machine) left it.
+        desktop = self._desktop
+        desktop.cwd = self.cwd
+        res = desktop.execute(command, cwd=cwd, **kwargs)
         self.cwd = desktop.cwd
-        if note := self._take_note(kwargs):  # set by _switch under its lock: shown exactly once
-            res["output"] = note + "\n" + res["output"]
+        return res
+
+    def _probe(self) -> str | None:
+        """The PC's token; None when its SSH port closed since _ssh_up (it fell asleep)."""
+        error = None
+        for _ in range(2):  # a dead connection on an open port: retry once, freshly connected
+            try:
+                with self._lock:
+                    if self._desktop is None:
+                        self._desktop = DesktopEnvironment(self._cfg, self.cwd, self.timeout)
+                if (token := self._desktop.probe()) is not None:
+                    return token
+            except EnvironmentConnectionError as e:
+                error = e
+            if not _ssh_up(self._cfg):
+                return None
+        raise error or EnvironmentConnectionError(
+            f"SSH to {self._cfg['ssh_host']}:{self._cfg['ssh_port']} fails although the port answers")
+
+    def _with_note(self, res: dict, machine: str, kwargs: dict[str, Any], woke: bool = False) -> dict:
+        """Prefix the note when this session changed machines; only terminal-tool commands
+        (bounded_capture) carry it — file tools parse a clean output, and keep it pending."""
+        with self._lock:
+            if machine != self._ran_on or woke:
+                self._ran_on = machine
+                self._note = ("[PC woken for this command]" if woke
+                              else "[PC awake: running on the PC]" if machine == "pc"
+                              else "[PC asleep: running on the Pi; exit 126/127/137 wakes it]" if self._memory_max
+                              else "[PC asleep: running on the Pi; exit 126/127 wakes it]")
+            if not (kwargs.get("bounded_capture") and self._note):
+                return res
+            note, self._note = self._note, None
+        res["output"] = note + "\n" + res["output"]
         return res
 
     def cleanup(self) -> None:
@@ -764,10 +681,7 @@ class SleepwalkProvider(TerminalEnvironmentProvider):
         )
 
     def create_environment(self, *, cwd: str, timeout: int, task_id: str = "default", **kwargs: Any):
-        cfg = _load_cfg(self._ctx)
-        if _ssh_up(cfg):
-            return DesktopEnvironment(cfg, cwd or cfg["desktop_path"], timeout, task_id=task_id)
-        return PiEnvironment(cfg, cwd, timeout, task_id=task_id)
+        return SleepwalkEnvironment(_load_cfg(self._ctx), cwd, timeout, task_id=task_id)
 
 
 def register(ctx: Any) -> None:

@@ -23,24 +23,21 @@ sleepwalk is a Hermes terminal backend that gives you both:
 From the agent's point of view it's one ordinary terminal. It doesn't need to know where its
 commands run.
 
-## How a session flows
+## How a command flows
 
-1. A new conversation starts. If the desktop answers on SSH, the session goes straight to the
-   desktop. Otherwise it starts on the Pi.
-2. On the Pi, each command runs in a private overlay over the synced workspace. When it
+Every command picks its machine on its own; a conversation has no "mode".
+
+1. If the desktop answers on SSH, the command runs there.
+2. Otherwise it runs on the Pi, in a private overlay over the synced workspace. When it
    finishes, its file changes are written back into the Syncthing folder and synced to the
    desktop the next time it's awake.
-3. The first command the Pi can't run — a denied tool (`gcc`, `make`, `cargo`, …), a missing
-   command (exit 127), exit 126, or an OOM kill — throws away its own changes, wakes the desktop
-   and runs again there.
-4. If the desktop later suspends mid-session, the next command finds it asleep and hands the
-   session back to the Pi instead of waking it — but only for work the Pi can do. A command the
-   Pi can't run, a background job, work whose directory is outside the synced workspace, or a
-   mirror that is not up to date still wakes the desktop. Falling back does not wake the PC a
-   second time: the wake that carried you to the desktop is paid once.
+3. A command the Pi can't run — a denied tool (`gcc`, `make`, `cargo`, …), a missing command
+   (exit 127), exit 126, or an OOM kill — throws away its own changes, wakes the desktop and runs
+   again there. Background jobs and a Pi copy that is not up to date wake the desktop straight
+   away.
 
-A session left idle for longer than Hermes' terminal lifetime (five minutes by default) is rebuilt
-on its next command, so the phase is re-decided from scratch after any idle gap.
+So a conversation follows the desktop: once the desktop suspends, the next command runs on the Pi
+without waking it, and once something wakes the desktop, commands run there again.
 
 The Pi refuses the toolchain that would build on it (`gcc*`, `make`, `cargo`, …) with stubs:
 running one, or letting another program run it, wakes the desktop instead of putting aarch64
@@ -188,16 +185,18 @@ The rest of this README is the detailed design, for the curious and for contribu
 
 ## How it works (in detail)
 
-1. **Phase at environment creation (no persisted state):** quick TCP connect to the desktop's SSH
-   port. If it answers → **Desktop phase** directly; otherwise → **Pi phase**.
-2. **Pi phase.** `uses_host_filesystem = False`, so Hermes' file tools go through `execute()` too.
-   At start the plugin checks `desktop_path` is a real directory — a leftover symlink from the old
-   `/mnt` layout is refused — and mounts the per-command overlay directly onto it.
-   Per command:
-   - **Desktop awake?** TCP-probe the desktop's SSH port first; if it answers, switch (through the
-     normal barrier, no WoL) so the Pi never edits the mirror under a live desktop.
+One environment class serves every session; `uses_host_filesystem = False`, so Hermes' file tools
+go through `execute()` too. At start the plugin checks `desktop_path` is a real directory — a
+leftover symlink from the old `/mnt` layout is refused — and mounts the per-command overlay
+directly onto it. The design rationale is in [docs/stateless-routing.md](docs/stateless-routing.md).
+
+1. **Routing, per command:** a quick TCP connect to the desktop's SSH port. If it answers, the
+   command runs on the desktop (4.), so the Pi never edits the mirror under a live desktop.
+   Otherwise it runs on the Pi (2.), and moves to the desktop only when the Pi cannot take it.
+2. **On the Pi:**
    - **Stale check:** `GET /rest/db/status?folder=…`; if `needTotalItems > 0` the mirror is behind
-     the desktop → switch (no local run). Syncthing unreachable or erroring counts as stale.
+     the desktop → wake it and run there (no local run). Syncthing unreachable or erroring counts
+     as stale.
    - **Run:** `unshare --mount --propagation unchanged --pid --fork --kill-child` (as root; the
      container's AppArmor profile refuses `private`, which changes the propagation of `/`, so the
      plugin instead refuses to start if the mounts holding `desktop_path` or
@@ -205,7 +204,7 @@ The rest of this README is the detailed design, for the curious and for contribu
      unprivileged runs use `--map-root-user --propagation private`) mounts a plain
      overlayfs (lower = `mirror_dir`, fresh upper/work dirs under the Pi work root,
      `redirect_dir=off,metacopy=off`) directly at `desktop_path`, then bind-remounts `mirror_dir`
-     read-only inside the namespace: direct writes to the mirror fail with `EROFS` (no switch; only
+     read-only inside the namespace: direct writes to the mirror fail with `EROFS` (no wake; only
      the commit, outside the namespace, writes to it). The mount is private to the command, so
      neither the rest of the container nor Syncthing sees it; the pid namespace kills stray
      background jobs when the command exits. `PATH` puts a stub dir first: every denied name
@@ -220,9 +219,8 @@ The rest of this README is the detailed design, for the curious and for contribu
      catches masked misses like `foo || true`, `env`/`timeout`/`xargs` exiting 127, and
      `find -exec`/`-execdir`/`-ok`/`-okdir` naming a program that isn't on `PATH`); exit 126 (not
      executable, wrong architecture, the wrapper's own failed `cd`) or 127; an OOM kill recorded in
-     the command's memory cgroup — the upper dir is discarded and the command runs once on the
-     desktop after the switch. The agent gets one short note per phase event (first Pi command,
-     the switch, a hand-back, a desktop-born session).
+     the command's memory cgroup — the upper dir is discarded, the desktop is woken (3.) and the
+     command runs once there.
    - **Otherwise** (any other exit code, failing tests included) the upper dir is **committed**
      into `mirror_dir` under a commit lock (one commit at a time): whiteouts delete the lower
      path, opaque dirs replace the lower dir wholesale, files/symlinks/dirs are copied with mode and
@@ -231,37 +229,49 @@ The rest of this README is the detailed design, for the curious and for contribu
      truncated; dir modes are set after their children (read-only dirs). Then Syncthing is told exactly
      what changed: `POST /rest/db/scan?folder=…&sub=…` for each top-most changed path (no full
      rescan, no reliance on its watcher). A failed scan is reported in the output and retried
-     before the next command and before any switch.
+     before the next Pi command and before the next desktop barrier.
    - Interrupted, timed-out or signal-killed (negative exit code, e.g. Hermes' hard timeout) Pi
-     commands are rolled back (upper discarded) and do not switch; the output gets a note that the
+     commands are rolled back (upper discarded) and wake nothing; the output gets a note that the
      command's file changes were discarded.
-   - **Session moved on meanwhile:** a Pi command that finishes after the session switched to the
-     desktop (a parallel command needed it), or while the desktop's SSH port answers, is not
-     committed: its changes are discarded with a note to rerun it. The switch waits for an
-     in-flight commit and scans it first, so no commit ever lands under a live desktop.
-   - Hermes `background=true` commands switch immediately; a Pi command is never handed to the
-     background mid-run (it couldn't be committed).
-3. **Switch (under a lock, once):** flush pending scans, run `wol_command`, wait for the desktop's
-   SSH port (skipped when it already answers), swap in the desktop environment. Every WoL is
-   logged at INFO (`sleepwalk: waking the desktop for task <id>: <reason>`), so an unexpected
-   wake can be traced to its session; the switch note says "awoken" only when this session
-   actually woke the PC, "awake" when it was up already.
-4. **Desktop phase (SSH):** Hermes' `SSHEnvironment` with `sync_files=False`, `persistent=False`,
+   - **Desktop used meanwhile:** a process-wide counter of desktop commands (any session) is
+     read when a Pi command starts. If it moved by commit time, or the desktop's SSH port answers
+     then, the command is not committed: its changes are discarded with a note to rerun it. A
+     desktop command bumps the counter under the commit lock, so it waits for an in-flight commit
+     and its barrier scans that commit's paths.
+   - Hermes `background=true` commands wake the desktop immediately; a Pi command is never handed
+     to the background mid-run (it couldn't be committed).
+3. **Wake (one at a time):** run `wol_command` and wait for the desktop's SSH port (skipped when
+   it already answers). Every WoL is logged at INFO (`sleepwalk: waking the desktop for task
+   <id>: <reason>`), so an unexpected wake can be traced to its session.
+4. **On the desktop (SSH):** Hermes' `SSHEnvironment` (built on a session's first desktop
+   command, then reused) with `sync_files=False`, `persistent=False`,
    `-o ServerAliveInterval=5 -o ServerAliveCountMax=2`, every SSH command prefixed with
    `inhibit-exec --` so logind holds an `idle` block inhibitor for the entire process tree (`nohup`
    jobs included), and `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` cleared for every command (`env -u`
    in front of the remote command — the snapshot bootstrap rides the same command, keeping them
    out of the snapshot — so CLIs like `agy` don't switch to remote behaviour. Before each command
-   (under a lock) a cheap `true` runs over SSH; on exit 255 or
-   timeout, stale ControlMaster sockets are unlinked and, if the SSH port is closed, WoL runs
-   (logged, and announced in that command's output). The command itself runs once and is never
-   re-run.
-   - **Pi→desktop barrier:** before the first desktop command, after any reconnect and after a failed barrier, wait until
+   a probe reads the desktop's *token* over SSH (`boot_id` plus the suspend counter
+   `/sys/power/suspend_stats/success`, so it changes on every reboot and resume). On exit 255 or
+   timeout, stale ControlMaster sockets are unlinked; if the SSH port is closed by then the desktop
+   fell asleep and the command runs on the Pi instead (no wake), otherwise the probe is retried
+   once over a fresh connection. The command itself runs once and is never re-run.
+   - **Pi→desktop barrier, when due:** it costs seconds on a Pi, so it runs only when the
+     `(token, Pi commits)` pair differs from the one the last successful barrier saw — that is,
+     after the desktop resumed or rebooted, or after a Pi command committed changes (any
+     session). There is no desktop→Pi barrier: each desktop command holds an idle inhibitor, and
+     once it is released the desktop stays up a full idle timeout, long after Syncthing's watcher
+     has sent its changes. The barrier flushes pending scans, then waits until
      `GET /rest/db/completion?folder=…&device=<desktop_device_id>` reports `completion == 100` and
      nothing needed. `desktop_device_id` is checked first: it must not be the Pi Syncthing's own
      ID (`/rest/system/status` `myID`, whose completion is always 100) and must be in the folder's
      device list (`/rest/config/folders/<id>`); otherwise the command fails at once. On `sync_wait_timeout` the command fails with an error and does not run on a
      stale desktop.
+5. **Notes to the agent:** terminal-tool commands (`bounded_capture`) get a one-line note before
+   the first command of a session and whenever a command runs on a different machine than the
+   session's previous one: `[PC asleep: running on the Pi; exit 126/127/137 wakes it]` (no `137`
+   with `memory_max: 0`), `[PC awake: running on the PC]`, or `[PC woken for this command]` when
+   this command sent the WoL. A note earned by a file-tool call waits for the next terminal
+   command; file tools parse a clean output.
 
 ## Caveats
 
@@ -276,15 +286,18 @@ The rest of this README is the detailed design, for the curious and for contribu
   with 126 and moves the command to the desktop (it would be the wrong architecture anyway).
 - **Freshness assumption:** the mirror is treated as current when the Pi's Syncthing needs nothing.
   That holds because the desktop only suspends after an idle timeout, long enough to announce its
-  changes; edits the desktop never announced are invisible to the Pi. Handing a session back to the
-  Pi mid-session rests on the same assumption: the desktop phase's last announce has to have landed
-  before it slept, or the Pi works from a mirror that is briefly behind.
+  changes; edits the desktop never announced are invisible to the Pi. Running on the Pi right after
+  the desktop slept rests on the same assumption: a manual suspend straight after a desktop
+  command, or a Syncthing outage for the whole idle timeout, leaves the Pi briefly behind.
+- **Paths outside `desktop_path` are per machine.** After a desktop command `cd /tmp`, the next
+  command runs in `/tmp` on whichever machine it lands on. A directory that exists only on the
+  desktop makes the Pi's `cd` fail (exit 126), which wakes the desktop.
 - **Missing-program detection covers the denied names and bash-visible misses.** A stubbed name is
   caught even when another program execs it through `PATH` (pip calling gcc, make calling cc). Not
   caught: git hooks (they run under `sh`, without the bash hooks) whose tools are missing on the
   Pi, git's editor (`git commit` without `-m`), and `#!/usr/bin/env X` scripts whose 127 is masked
   (`./x.js || true`) when X isn't stubbed. These end with their normal error on the Pi and don't
-  switch.
+  wake the desktop.
 - **The stubs are accident-proofing, not a sandbox.** Absolute paths (`/usr/bin/python3`,
   `env PATH=/usr/bin …`) run anything in the container, and the command is (userns-)root in its
   own mount namespace, so it could also unmount or remount the read-only mirror. Pi commands run
@@ -336,21 +349,19 @@ scans propagate commits) for the barrier tests. Other tests use a tiny real HTTP
   `tools.environments.base.BaseEnvironment`.
 - Non-public / protected Hermes internals:
   - `ProcessRegistry.spawn_via_env` command shape (`nohup ... hermes_bg_`) to detect
-    `background=true` — **most fragile** (a format change silently breaks immediate switching).
+    `background=true` — **most fragile** (a format change silently breaks waking for background jobs).
   - `SSHEnvironment._build_ssh_command` (inject `ServerAlive*` options, `env -u` for the SSH
     session vars and `inhibit-exec --`)
-  - `SSHEnvironment._run_ssh` (pre-command `true` health check)
-  - `BaseEnvironment._before_execute` (hook for that check and the sync barrier)
-  - `SSHEnvironment._control_sockets` (unlink stale ControlMaster sockets when the check fails)
-  - `SSHEnvironment.__init__(probe_only=…)` — what gives a detachable desktop its own ControlPath,
-    so a stale `cleanup()` (explicit or from `__del__`) can never close a successor's master
+  - `SSHEnvironment._run_ssh` (pre-command token probe)
+  - `SSHEnvironment._control_sockets` (unlink stale ControlMaster sockets when the probe fails)
   - `tools.environments.base_output._popen_bash` (spawn `unshare` with Hermes' async stdin piping)
-  - `BaseEnvironment._wait_for_process` (decide switch/commit and clean up overlay dirs; marked
+  - `BaseEnvironment._wait_for_process` (decide wake/commit and clean up overlay dirs; marked
     "not overridden" in Hermes; an exception raised there must propagate out of `execute()`), the
-    `execute()` `yield_handler` kwarg (dropped in Pi phase) and `bounded_capture` kwarg (the phase
+    `execute()` `yield_handler` kwarg (dropped on the Pi) and `bounded_capture` kwarg (the
     notes ride on terminal-tool commands only; file-op probes parse a clean output)
   - `BaseEnvironment._run_bash` and `get_temp_dir` (documented subclass hooks)
   - `pm.user_facing.user_facing_path` (Pi PATH ordered like the stock local terminal: system
     tools before Hermes' managed Python/Node copies)
-  - `tools.environments.ssh.SSHEnvironment` (subclassed for desktop execution)
+  - `tools.environments.ssh.SSHEnvironment` (subclassed for desktop execution) and
+    `BaseEnvironment.cwd` (one session cwd, handed to whichever machine runs the command)
   - `tools.environments.base.EnvironmentConnectionError` (wake, barrier and commit failures)

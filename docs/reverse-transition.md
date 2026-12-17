@@ -1,5 +1,7 @@
 # Design: Desktop → Pi Reverse Transition
 
+> **Superseded** by [stateless-routing.md](stateless-routing.md): sessions no longer have phases.
+
 **Status:** Implemented on this branch — always-on inside `PiEnvironment`, no config knob  
 **Branch:** `reverse-transition` (based on `main` at `76c8b8c`)  
 **Scope:** Allow an active sleepwalk session whose desktop has gone to sleep to fall back to the Pi for light work instead of waking the desktop via Wake-on-LAN.

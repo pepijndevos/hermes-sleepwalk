@@ -4,6 +4,7 @@ import concurrent.futures
 import contextlib
 import glob
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -34,7 +35,8 @@ for p in (str(HERMES_ROOT), str(REPO_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from sleepwalk import DesktopEnvironment, PiEnvironment, SleepwalkProvider, _rmtree, _ssh_up  # noqa: E402
+import sleepwalk  # noqa: E402
+from sleepwalk import SleepwalkEnvironment, SleepwalkProvider, _rmtree, _ssh_up  # noqa: E402
 from tools.environments.base import EnvironmentConnectionError  # noqa: E402
 
 _FAKE_SSH = """#!/usr/bin/env bash
@@ -73,6 +75,7 @@ class _FixedSyncthing(ThreadingHTTPServer):
 
     def __init__(self):
         self.scans: list[str] = []
+        self.completions = 0  # one per barrier attempt that reached the completion check
 
         class Handler(BaseHTTPRequestHandler):
             def _reply(self, obj):
@@ -83,6 +86,7 @@ class _FixedSyncthing(ThreadingHTTPServer):
                 self.wfile.write(body)
 
             def do_GET(self):
+                self.server.completions += urllib.parse.urlparse(self.path).path == "/rest/db/completion"
                 self._reply({
                     "/rest/db/status": {"needTotalItems": 0}, "/rest/system/status": {"myID": "PI"},
                     "/rest/config/folders/code": {"devices": [{"deviceID": "PI"}, {"deviceID": "DESKTOP"}]},
@@ -209,6 +213,12 @@ class _Base(unittest.TestCase):
         })
         self._set_wol(self.port)
 
+        # Process-wide routing state: every test starts as a fresh Hermes process would.
+        sleepwalk._pi_commits = sleepwalk._pc_runs = 0
+        sleepwalk._confirmed = None
+        sleepwalk._unscanned.clear()
+        self.addCleanup(setattr, sleepwalk, "_PROBE", sleepwalk._PROBE)
+
         import agent.terminal_env_registry as reg
         self.provider = SleepwalkProvider()
         reg.register_provider(self.provider)
@@ -261,17 +271,17 @@ class _Base(unittest.TestCase):
         from tools.terminal_tool import _active_environments, _resolve_container_task_id
         return _active_environments[_resolve_container_task_id(task_id)]
 
-    def _create(self, cls: type, cwd: str | None = None, task_id: str = "default"):
+    def _create(self, cwd: str | None = None, task_id: str = "default") -> SleepwalkEnvironment:
         env = self.provider.create_environment(
             cwd=str(self.desktop) if cwd is None else cwd, timeout=30, task_id=task_id)
         self._extra_envs.append(env)
-        self.assertIsInstance(env, cls)
+        self.assertIsInstance(env, SleepwalkEnvironment)
         return env
 
-    def _new_pi_env(self, *, fresh_port: bool = False, cwd: str | None = None) -> PiEnvironment:
+    def _new_pi_env(self, *, fresh_port: bool = False, cwd: str | None = None) -> SleepwalkEnvironment:
         if fresh_port:
             self._set_wol(_free_port())
-        return self._create(PiEnvironment, cwd)
+        return self._create(cwd)
 
     def _open_port(self) -> socket.socket:
         """The desktop is awake: its SSH port answers."""
@@ -279,11 +289,20 @@ class _Base(unittest.TestCase):
         self.addCleanup(srv.close)
         return srv
 
-    def _assert_stayed_on_pi(self, env: PiEnvironment) -> None:
+    def _assert_stayed_on_pi(self, env: SleepwalkEnvironment) -> None:
         self.assertEqual(self._wol_count(), 0)
-        self.assertIsNone(env._desktop)
+        self.assertIsNone(env._desktop)  # the SSH side is built by the first PC command only
 
-    def _desktop_sleeps(self, env: PiEnvironment) -> None:
+    def _desktop_wakes(self) -> None:
+        """The desktop wakes by itself (no WoL from us): something listens on the SSH port."""
+        srv = subprocess.Popen([sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(self.port)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(srv.wait)  # runs after tearDown killed it
+        with self.pid_file.open("a") as f:
+            f.write(f"{srv.pid}\n")
+        _until(lambda: _ssh_up({"ssh_host": "127.0.0.1", "ssh_port": self.port}), 15, "desktop port open")
+
+    def _desktop_sleeps(self, env: SleepwalkEnvironment) -> None:
         """Put the desktop back to sleep: free the SSH port and make the fake ssh report it dead."""
         if self.pid_file.is_file():
             for pid in map(int, self.pid_file.read_text().split()):
@@ -291,6 +310,7 @@ class _Base(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(p, signal.SIGKILL)
         _until(lambda: not _ssh_up(env._cfg), 15, "desktop port closed")
+        sleepwalk._PROBE = f"echo {uuid.uuid4().hex}"  # resuming changes the PC token
         flag = self.root / "sleep_flag"
         flag.write_text("1", encoding="utf-8")
         os.environ["FAKE_SSH_FAIL_ONCE"] = str(flag)
@@ -382,7 +402,7 @@ class TestSleepwalk(_Base):
         self.assertIn("from-mirror", t["output"])
 
         env = self._active_env(tid)
-        self.assertIsInstance(env, PiEnvironment)
+        self.assertIsInstance(env, SleepwalkEnvironment)
         self._assert_stayed_on_pi(env)
         self.assertEqual(list(env._work_root.glob("cmd-*")), [])
         self.assertEqual(_snapshot_tree(self.mirror), before)
@@ -459,12 +479,78 @@ class TestSleepwalk(_Base):
         self.assertEqual(pi.cwd, str(self.desktop))
         self.assertIn("from-mirror", pi.execute("cat sub/note.txt")["output"])
         self._open_port()
-        desk = self._create(DesktopEnvironment, cwd="/tmp")
-        self.assertEqual(desk.cwd, "/tmp")
-        for env in (pi, desk):
-            self.assertIn("from-desktop", env.execute("cat sub/note.txt", cwd=str(self.desktop))["output"])
-        self.assertIsNotNone(pi._desktop)
+        new = self._create(cwd="/tmp")
+        for env in (pi, new):
+            self.assertIn("from-desktop", env.execute("cat sub/note.txt")["output"])
         self.assertEqual(self._wol_count(), 0)
+
+    def test_session_born_with_the_pc_awake_runs_on_the_pi_once_it_sleeps(self):
+        self._desktop_wakes()
+        env = self._create()
+        self.assertIn("from-desktop", env.execute("cd sub && cat note.txt")["output"])
+        self.assertEqual(env.cwd, str(self.desktop / "sub"))  # a PC cd carries over to the Pi
+        self._desktop_sleeps(env)
+        res = env.execute("cat note.txt; echo pi > pi.txt")
+        self.assertIn("from-mirror", res["output"])
+        self.assertEqual((self.mirror / "sub" / "pi.txt").read_text(), "pi\n")  # committed on the Pi
+        self.assertEqual(self._wol_count(), 0)
+
+    def test_barrier_runs_only_when_the_pc_resumed_or_the_pi_committed(self):
+        self._desktop_wakes()
+        env = self._create()
+        for _ in range(3):
+            self.assertEqual(env.execute("true")["returncode"], 0)
+        self.assertEqual(self.syncthing.completions, 1)  # the first PC command only
+        sleepwalk._PROBE = "echo resumed"  # a new PC token: rebooted or resumed
+        for _ in range(2):
+            env.execute("true")
+        self.assertEqual(self.syncthing.completions, 2)
+        self._desktop_sleeps(env)
+        env.execute("cat hello.txt")  # changes nothing on the Pi: no barrier owed for it
+        env.execute("echo pi > pi.txt")
+        os.environ.pop("FAKE_SSH_FAIL_ONCE")
+        sleepwalk._PROBE = "echo resumed"  # the same token: only the Pi commit makes the barrier due
+        self._desktop_wakes()
+        for _ in range(2):
+            env.execute("true")
+        self.assertEqual(self.syncthing.completions, 3)
+        # Another session shares the confirmation: nothing changed, no barrier.
+        self.assertIn("pi", self._create().execute("cat pi.txt")["output"])
+        self.assertEqual(self.syncthing.completions, 3)
+        self.assertEqual(self._wol_count(), 0)
+
+    def test_probe_that_finds_the_pc_asleep_runs_on_the_pi(self):
+        # The port answers _ssh_up, but the PC suspends before the probe: the probe's ssh dies
+        # (255) and the port is closed by then. The command runs on the Pi; nothing is woken.
+        self._desktop_wakes()
+        env = self._create()
+        env.execute("true")  # the SSH side exists, its ControlMaster about to go stale
+        asleep = self.root / "asleep"
+        asleep.write_text("1")
+        _write_exec(self.fakebin / "ssh", _FAKE_SSH.replace("set -e\n", (
+            f"set -e\nif [ -e {asleep} ]; then rm {asleep}; kill -9 $(cat {self.pid_file}); sleep 0.2; exit 255; fi\n"), 1))
+        res = env.execute("cat sub/note.txt; echo pi > pi.txt", bounded_capture=True)
+        self.assertTrue(res["output"].startswith("[PC asleep: running on the Pi; exit 126/127 wakes it]\n"), res)
+        self.assertIn("from-mirror", res["output"])
+        self.assertTrue((self.mirror / "pi.txt").is_file())
+        self.assertEqual(self._wol_count(), 0)
+
+    def test_notes_appear_exactly_on_machine_changes(self):
+        env = self._new_pi_env()
+        notes = []
+        for cmd, change in (("true", None), ("true", None), ("no_such_tool_xyz", None), ("true", None),
+                            ("true", "sleep"), ("true", None), ("true", "wake"), ("true", None)):
+            if change == "sleep":
+                self._desktop_sleeps(env)
+            elif change == "wake":
+                os.environ.pop("FAKE_SSH_FAIL_ONCE")
+                self._desktop_wakes()
+            out = env.execute(cmd, bounded_capture=True)["output"]
+            notes.append(out.split("\n", 1)[0] if out.startswith("[PC") else None)
+        pi = "[PC asleep: running on the Pi; exit 126/127 wakes it]"
+        self.assertEqual(notes, [pi, None, "[PC woken for this command]", None, pi, None,
+                                 "[PC awake: running on the PC]", None])
+        self.assertEqual(self._wol_count(), 1)
 
     def test_file_tools_commit_to_mirror(self):
         from tools.file_tools import patch_tool, write_file_tool
@@ -557,18 +643,6 @@ class TestSleepwalk(_Base):
         self._assert_stayed_on_pi(env)
         self.assertEqual(self._wol_count(), 0)
 
-    def test_phase_notes_appear_once_per_event(self):
-        env = self._new_pi_env()
-        res = env.execute("true", bounded_capture=True)
-        self.assertTrue(res["output"].startswith("[PC unavailable, running on the Pi; exit 126/127 wakes it]\n"), res)
-        res = env.execute("true", bounded_capture=True)
-        self.assertNotIn("[PC", res["output"])  # never repeated on later commands
-        # The command that triggers the switch gets its own note, once.
-        res = env.execute("no_such_tool_xyz", bounded_capture=True)
-        self.assertTrue(res["output"].startswith("[PC awoken, files synced, session continues on PC]\n"), res)
-        res = env.execute("true", bounded_capture=True)
-        self.assertNotIn("[PC", res["output"])
-
     def test_a_file_tool_switch_does_not_eat_the_note(self):
         # Review 2: a file tool calls execute without bounded_capture; when it switches the
         # session the note must survive it and surface on the next foreground terminal command,
@@ -582,14 +656,13 @@ class TestSleepwalk(_Base):
         res = json.loads(write_file_tool(str(self.desktop / "second.txt"), "on-the-desktop\n", task_id=tid))
         self.assertIsNone(res.get("error"), res)
         env = self._active_env(tid)
-        self.assertIsInstance(env, PiEnvironment)
-        self.assertIsNotNone(env._desktop)  # the file tool switched the session
+        self.assertIsNotNone(env._desktop)  # the file tool ran on the PC
         self.assertTrue((self.desktop / "second.txt").is_file())
         self.assertFalse((self.mirror / "second.txt").exists())  # written on the desktop, not committed
         t = json.loads(terminal_tool(command="cat second.txt", task_id=tid))
         self.assertEqual(t["exit_code"], 0, t)
         # The PC was already up (no WoL above): the note must not claim this session woke it.
-        self.assertTrue(t["output"].startswith("[PC awake, files synced, session continues on PC]\n"), t)
+        self.assertTrue(t["output"].startswith("[PC awake: running on the PC]\n"), t)
         t = json.loads(terminal_tool(command="true", task_id=tid))
         self.assertNotIn("[PC", t["output"])
 
@@ -602,77 +675,48 @@ class TestSleepwalk(_Base):
             futures = [pool.submit(env.execute, f"no_such_{n}_999", bounded_capture=True)
                        for n in ("one", "two")]
             results = [f.result() for f in futures]
-        self.assertEqual(sum("[PC awoken" in r["output"] for r in results), 1)
+        self.assertEqual(sum("[PC woken" in r["output"] for r in results), 1)
         self.assertEqual(self._wol_count(), 1)
         for r in results:
             self.assertEqual(r["returncode"], 127, r)  # both ran to completion, on the desktop
-
-    def test_hand_back_to_the_pi_is_announced_once(self):
-        env = self._new_pi_env()
-        env.execute("no_such_tool_xyz")  # onto the desktop
-        self._desktop_sleeps(env)
-        res = env.execute("true", bounded_capture=True)
-        self.assertTrue(res["output"].startswith("[PC asleep, back on the Pi]\n"), res)
-        res = env.execute("true", bounded_capture=True)
-        self.assertNotIn("[PC", res["output"])
 
     def test_temp_dir_is_one_path_on_both_sides(self):
         # Hermes asks get_temp_dir() before a command and may run that command on the desktop
         # (execute_code stages its sandbox this way). A Pi-only path made the desktop's mkdir fail.
         pi = self._new_pi_env()
         self.assertEqual(pi.execute("echo $TMPDIR")["output"].strip(), pi.get_temp_dir())
-        self._open_port()
-        desk = self._create(DesktopEnvironment)
-        self.assertEqual(pi.get_temp_dir(), desk.get_temp_dir())
+        self.assertEqual(pi.get_temp_dir(), "/tmp")
 
     def test_every_wake_is_logged_with_task_and_reason(self):
         # The desktop was up already: a switch, but no wake to log, and no claim of one.
-        pi = self._create(PiEnvironment, task_id="chat-41")
+        pi = self._create(task_id="chat-41")
         srv = self._open_port()
         with self.assertLogs("sleepwalk", "INFO") as logs:
+            logging.getLogger("sleepwalk").info("marker")  # assertLogs needs one record
             res = pi.execute("true", bounded_capture=True)
         self.assertFalse([line for line in logs.output if "waking the desktop" in line], logs.output)
-        self.assertTrue(res["output"].startswith("[PC awake, files synced, session continues on PC]\n"), res)
+        self.assertTrue(res["output"].startswith("[PC awake: running on the PC]\n"), res)
         srv.close()
 
         # A Pi command that needs the desktop: one wake, logged with the task and the reason.
         self._set_wol(_free_port())
-        pi = self._create(PiEnvironment, task_id="chat-42")
+        pi = self._create(task_id="chat-42")
         with self.assertLogs("sleepwalk", "INFO") as logs:
             pi.execute("no_such_tool_xyz")
         wakes = [line for line in logs.output if "waking the desktop" in line]
         self.assertEqual(len(wakes), 1, logs.output)
         self.assertIn("chat-42", wakes[0])
         self.assertIn("command needs the desktop", wakes[0])
-
-        # A PC-born session finding the PC asleep wakes it: logged, and announced in the output.
-        desk = self._create(DesktopEnvironment, task_id="chat-43")
-        desk.execute("true", bounded_capture=True)  # consume the PC-born note
-        self._desktop_sleeps(pi)
-        with self.assertLogs("sleepwalk", "INFO") as logs:
-            res = desk.execute("echo back", bounded_capture=True)
-        wakes = [line for line in logs.output if "waking the desktop" in line]
-        self.assertEqual(len(wakes), 1, logs.output)
-        self.assertIn("chat-43", wakes[0])
-        self.assertTrue(res["output"].startswith("[PC was asleep, woken to run this]\n"), res)
-        self.assertEqual(self._wol_count(), 2)
-
-    def test_desktop_born_session_is_announced_once(self):
-        self._open_port()
-        desk = self._create(DesktopEnvironment)
-        res = desk.execute("true", bounded_capture=True)
-        self.assertTrue(res["output"].startswith("[PC awake, running on the PC]\n"), res)
-        res = desk.execute("true", bounded_capture=True)
-        self.assertNotIn("[PC", res["output"])
+        self.assertEqual(self._wol_count(), 1)
 
     def test_desktop_commands_do_not_see_ssh_session_vars(self):
         # The fake ssh exports them like sshd does; a desktop command must see none of them, and the
         # snapshot must not have captured them either.
         self._open_port()
-        desk = self._create(DesktopEnvironment)
-        res = desk.execute("env | grep -E '^SSH_(CONNECTION|CLIENT|TTY)=' || echo none")
+        env = self._create()
+        res = env.execute("env | grep -E '^SSH_(CONNECTION|CLIENT|TTY)=' || echo none")
         self.assertIn("none", res["output"], res)
-        snap = Path(desk._snapshot_path).read_text(encoding="utf-8")
+        snap = Path(env._desktop._snapshot_path).read_text(encoding="utf-8")
         for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
             self.assertNotIn(var, snap)
 
@@ -691,7 +735,7 @@ class TestSleepwalk(_Base):
         os.environ["SLEEPWALK_MEMORY_MAX"] = "0"  # disables: no cgroup needed, and the note adapts
         env = self._new_pi_env()
         self.assertTrue(env.execute("true", bounded_capture=True)["output"].startswith(
-            "[PC unavailable, running on the Pi; exit 126/127 wakes it]"))
+            "[PC asleep: running on the Pi; exit 126/127 wakes it]"))
 
     def test_oom_kill_trips_the_wake(self):
         cg = _delegated_cgroup()
@@ -756,10 +800,9 @@ class TestSleepwalk(_Base):
             fa = pool.submit(env.execute, "rm -rf build && mkdir build && sleep 2 && echo A > build/a.o")
             time.sleep(0.5)
             self.assertEqual(pool.submit(env.execute, "no_such_tool_999 || true").result()["returncode"], 0)
-            self.assertIsNotNone(env._desktop)
             (self.mirror / "build" / "from-desktop.o").write_text("desktop work\n")
             ra = fa.result()
-        self.assertIn("moved to the desktop while this ran", ra["output"])
+        self.assertIn("desktop was in use while this ran", ra["output"])
         self.assertEqual(sorted(os.listdir(self.mirror / "build")), ["from-desktop.o", "old.o"])
         self.assertEqual(self.syncthing.scans, [])
         # Same when the desktop wakes up by itself during the command.
@@ -769,7 +812,7 @@ class TestSleepwalk(_Base):
         srv.bind(("127.0.0.1", env._cfg["ssh_port"]))
         threading.Timer(0.5, srv.listen).start()
         res = env.execute("echo x > x.txt && sleep 1")
-        self.assertIn("moved to the desktop while this ran", res["output"])
+        self.assertIn("desktop was in use while this ran", res["output"])
         self.assertFalse((self.mirror / "x.txt").exists())
 
     def test_missing_command_discards_pi_writes_and_runs_once_on_desktop(self):
@@ -826,7 +869,7 @@ class TestSleepwalk(_Base):
 
     def test_command_exiting_255_runs_once_without_retry(self):
         self._open_port()
-        desk = self._create(DesktopEnvironment)
+        desk = self._create()
         for idx, cmd in enumerate((
             "echo r >> {f}; (exit 255)",
             "echo r >> {f}; exit 255",
@@ -839,28 +882,26 @@ class TestSleepwalk(_Base):
             self.assertEqual(counter.read_text().splitlines(), ["r"], cmd)
             self.assertEqual(self._wol_count(), 0, cmd)
 
-    def test_desktop_exit_255_wakes_and_retries_once(self):
-        srv = self._open_port()
-        desk = self._create(DesktopEnvironment)
-        srv.close()  # simulate desktop going back to sleep
+    def test_dead_connection_on_an_open_port_reconnects_without_wake(self):
+        self._open_port()
+        env = self._create()
+        self.assertEqual(env.execute("true")["returncode"], 0)
         fail_flag = self.root / "fail_once"
         fail_flag.write_text("1")
-        os.environ["FAKE_SSH_FAIL_ONCE"] = str(fail_flag)
-        res = desk.execute("echo back-awake")
+        os.environ["FAKE_SSH_FAIL_ONCE"] = str(fail_flag)  # a stale ControlMaster: the probe's ssh dies
+        res = env.execute("echo still-awake; cat sub/note.txt")
         self.assertEqual(res["returncode"], 0, res)
-        self.assertIn("back-awake", res["output"])
-        self.assertEqual(self._wol_count(), 1)
+        self.assertIn("from-desktop", res["output"])  # retried on the PC, freshly connected
+        self.assertEqual(self._wol_count(), 0)
 
-    def test_failed_barrier_after_reconnect_is_retried(self):
+    def test_failed_barrier_is_retried(self):
         self._open_port()
-        desk = self._create(DesktopEnvironment)
+        desk = self._create()
         self.assertEqual(desk.execute("true")["returncode"], 0)  # barrier passed once
         good_url, ran = desk._cfg["syncthing_url"], self.root / "ran"
         desk._cfg.update(syncthing_url=f"http://127.0.0.1:{_free_port()}", sync_wait_timeout=1)
-        fail_flag = self.root / "fail_once"
-        fail_flag.write_text("1")
-        os.environ["FAKE_SSH_FAIL_ONCE"] = str(fail_flag)  # the next probe finds the connection dead
-        for _ in range(2):  # the reconnect's barrier fails, then the next command must retry it
+        sleepwalk._PROBE = "echo resumed"  # the PC resumed: the barrier is due again
+        for _ in range(2):  # the barrier fails, then the next command must retry it
             with self.assertRaisesRegex(EnvironmentConnectionError, "stale desktop"):
                 desk.execute(f"echo x >> {ran}")
         self.assertFalse(ran.exists())
@@ -871,10 +912,8 @@ class TestSleepwalk(_Base):
     def test_desktop_sleep_hands_the_command_back_to_the_pi(self):
         env = self._new_pi_env()
         env.execute("no_such_tool_xyz")  # missing on the Pi: 127 -> onto the desktop
-        self.assertIsNotNone(env._desktop)
         self._desktop_sleeps(env)
         res = env.execute("echo pi-again > note-back.txt; cat note-back.txt")
-        self.assertIsNone(env._desktop)
         self.assertIn("pi-again", res["output"])
         self.assertEqual((self.mirror / "note-back.txt").read_text(), "pi-again\n")  # committed on the Pi
         self.assertEqual(self._wol_count(), 1)  # the wake that got us here; falling back does not re-wake
@@ -906,165 +945,39 @@ class TestSleepwalk(_Base):
             env.execute("echo x > never-ran.txt")
         self.assertFalse((self.mirror / "never-ran.txt").exists())  # it did not silently run on the Pi
 
-    def test_a_slow_pi_command_does_not_commit_after_a_round_trip(self):
-        # The ABA case: _desktop looks like "never left the Pi" again, but the mirror moved
-        # underneath. The slow command and the desktop phase touch the SAME path, a command runs
-        # after the sleep (a real detach happens), and a "go" file releases the slow command
+    def test_a_slow_pi_command_does_not_commit_after_another_session_used_the_pc(self):
+        # The ABA case: by commit time the PC is asleep again, so only the process-wide PC run
+        # counter shows that the mirror may have moved underneath. Another session uses the PC, the
+        # slow command and the PC touch the SAME path, and a "go" file releases the slow command
         # deterministically instead of a sleep race.
-        env = self._new_pi_env()
+        env, other = self._new_pi_env(), self._create(task_id="other")
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.addCleanup(pool.shutdown)
         go = self.root / "go"
         slow = pool.submit(env.execute, f"echo stale > fresh.txt; while [ ! -e {go} ]; do sleep 0.1; done")
         _until(lambda: list((self.root / "work").glob("sleepwalk-*/cmd-*/u/fresh.txt")), 10, "slow wrote upper")
-        env.execute("no_such_tool_xyz")  # Pi -> Desktop
-        self._desktop_sleeps(env)
-        (self.mirror / "fresh.txt").write_text("newer\n", encoding="utf-8")  # what the desktop phase wrote
-        env.execute("echo back")  # Desktop -> Pi actually happens: the session detaches and runs here
-        self.assertIsNone(env._desktop)
+        other.execute("no_such_tool_xyz")  # wakes the PC and runs there
+        self._desktop_sleeps(other)
+        (self.mirror / "fresh.txt").write_text("newer\n", encoding="utf-8")  # what the PC wrote
         go.write_text("1")
         res = slow.result(timeout=40)
-        self.assertIn("discarded", res["output"])  # the gen guard refused the stale overlay
+        self.assertIn("discarded", res["output"])  # the run counter refused the stale overlay
         self.assertEqual((self.mirror / "fresh.txt").read_text(), "newer\n")  # the newer content survived
 
-    def test_concurrent_sleep_commands_share_one_desktop(self):
-        # Review R1: two commands can both find the desktop asleep. The first re-switches to a new
-        # desktop (holding _commit_lock through the whole wake); the second's detach lands on the
-        # lock only after that desktop exists and is in use, and the second command then drops the
-        # dead desktop — its __del__ cleanup fires mid-test on its own thread. The stale detach must
-        # not clear the live successor, and the stale cleanup must not be able to close it: cleanup()
-        # sends ssh -O exit over the ControlPath family it knows, so the dead desktop's family must
-        # not contain the successor's socket.
+    def test_cwd_only_on_the_pc_wakes_it_after_it_slept(self):
+        # A PC-side cd into a directory the mirror does not have yet: on the Pi its cd fails
+        # (exit 126), which wakes the PC instead of running the command somewhere else.
         env = self._new_pi_env()
-        env.execute("no_such_tool_xyz")  # D1 via WoL
-        self._desktop_sleeps(env)  # port closed; fake ssh fails once
-        os.environ.pop("FAKE_SSH_FAIL_ONCE")  # from here the marker below drives every probe
-        asleep = self.root / "asleep"
-        asleep.write_text("1")
-        _write_exec(self.fakebin / "ssh", _FAKE_SSH.replace(
-            "set -e\n", f"set -e\nif [ -e {asleep} ]; then sleep 1; exit 255; fi\n", 1))
-        srv = shlex.join([sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(self.port)])
-        env._cfg["wol_command"] = (
-            f"echo wol >> {self.wol_log}; sleep 1; rm -f {asleep}; sleep 1; "
-            f"setsid {srv} </dev/null >/dev/null 2>&1 & echo $! >> {self.pid_file}")
-        created, ran_on, cleaned = [], [], []
-        a_probing, b_on_desktop = threading.Event(), threading.Event()
-        orig_init, orig_exec, orig_cleanup = (
-            DesktopEnvironment.__init__, DesktopEnvironment.execute, DesktopEnvironment.cleanup)
-        orig_probe = DesktopEnvironment._run_ssh
-
-        def rec_init(d, *a, **k):
-            orig_init(d, *a, **k)
-            created.append(d)  # D1 predates the patch; only successors are recorded
-
-        def rec_exec(d, *a, **k):
-            if a and a[0] == "echo b" and d not in created:
-                # b entered execute on D1 itself — created holds only successors, so a desktop in
-                # it is a successor. On a successor the event stays unset and the 30 s wait below
-                # fails loudly: the stale-detach-vs-live-successor shape would otherwise go
-                # unobserved while the socket assertion still passed.
-                b_on_desktop.set()
-            res = orig_exec(d, *a, **k)
-            ran_on.append(d)  # only completed runs; a raised _DesktopAsleep never gets here
-            return res
-
-        def rec_cleanup(d):
-            cleaned.append(d)
-            orig_cleanup(d)
-
-        def rec_probe(d, remote_cmd, timeout):
-            if remote_cmd == "true":
-                a_probing.set()  # a's sleep probe runs under D1._wake_lock, for its whole duration
-            return orig_probe(d, remote_cmd, timeout)
-
-        for name, rec in (("__init__", rec_init), ("execute", rec_exec), ("cleanup", rec_cleanup),
-                          ("_run_ssh", rec_probe)):
-            p = unittest.mock.patch.object(DesktopEnvironment, name, rec)
-            p.start()
-            self.addCleanup(p.stop)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            a = pool.submit(env.execute, "no_such_tool_xyz")
-            # Order the commands by signal, not by a fixed sleep: b is submitted only once a is
-            # inside its probe, holding D1._wake_lock. a cannot leave the probe (and so cannot
-            # detach) before the fake ssh's 1 s sleep ends, so b is guaranteed to enter D1's
-            # execute and hold D1 until its own detach lands — the race this test exists for.
-            self.assertTrue(a_probing.wait(30), "a never started probing the sleeping desktop")
-            b = pool.submit(env.execute, "echo b")
-            self.assertTrue(b_on_desktop.wait(30), "b never entered the desktop phase")
-            ra, rb = a.result(timeout=60), b.result(timeout=60)
-        self.assertEqual(ra["returncode"], 127, ra)  # a: the tool is missing on the desktop too
-        self.assertEqual(rb["returncode"], 0, rb)
-        # b's handler drops the dead desktop when its except block ends, so its __del__ cleanup has
-        # already fired (inline on b's thread) — the stale-cleanup race is exercised, not masked by
-        # a keep-alive reference. It must not be able to reach the live successor: cleanup() sends
-        # -O exit over the ControlPath family the desktop knows, and a fall_back desktop's family is
-        # its own (probe_only), never the shared user@host:port socket the successor rides.
-        self.assertEqual(len(cleaned), 1, "the dead desktop's __del__ cleanup must fire mid-test")
-        successor = created[0]
-        for d in cleaned:
-            self.assertNotIn(
-                successor.control_socket, d._control_sockets(),
-                "the stale desktop's cleanup could close the live successor's ControlMaster")
-        # The session converged on the one desktop a switched to: a stale detach neither spun up
-        # another environment nor touched the live one.
-        self.assertEqual(len(created), 1, "a stale detach must not spin up another desktop")
-        self.assertIs(env._desktop, created[0])
-        self.assertEqual(ran_on, [created[0], created[0]], "both commands must share the one desktop")
-
-    def test_desktop_that_flaps_back_to_sleep_is_reported_not_raised(self):
-        # Review R6: the desktop the session just switched to can fail both probes too (a flap
-        # mid-handshake). That must surface as EnvironmentConnectionError, not as the private
-        # _DesktopAsleep leaking out of execute().
-        env = self._new_pi_env()
-        env.execute("no_such_tool_xyz")  # D1 via WoL
-        self._desktop_sleeps(env)  # port closed; fake ssh fails once: D1 declares itself asleep
-        asleep = self.root / "asleep"
-        _write_exec(self.fakebin / "ssh", _FAKE_SSH.replace(
-            "set -e\n", f"set -e\nif [ -e {asleep} ]; then exit 255; fi\n", 1))  # not written yet:
-        orig_init = DesktopEnvironment.__init__  # the new desktop connects while the host is up,
-
-        def rec_init(d, *a, **k):
-            orig_init(d, *a, **k)  # then flaps behind it: every probe fails, the host is down
-            asleep.write_text("1")
-            if self.pid_file.is_file():  # kill the wake server the new desktop just connected to
-                for pid in map(int, self.pid_file.read_text().split()[-1:]):
-                    for p in _process_tree(pid):
-                        with contextlib.suppress(ProcessLookupError):
-                            os.kill(p, signal.SIGKILL)
-
-        p = unittest.mock.patch.object(DesktopEnvironment, "__init__", rec_init)
-        p.start()
-        self.addCleanup(p.stop)
-        with self.assertRaisesRegex(EnvironmentConnectionError, "back to sleep"):
-            env.execute("true; echo nohup hermes_bg_x")  # background: the Pi refuses it -> switch
+        env.execute("no_such_tool_xyz")  # onto the PC
+        (self.desktop / "unannounced").mkdir()  # exists on the PC, never announced
+        env.execute(f"cd {self.desktop / 'unannounced'}")
+        self._desktop_sleeps(env)
+        res = env.execute("cat ../sub/note.txt")
         self.assertEqual(self._wol_count(), 2)
-        self.assertIsNone(env._desktop)  # the flapping desktop was handed back; the session is on the Pi
+        self.assertEqual(res["returncode"], 0, res)
+        self.assertIn("from-desktop", res["output"])
 
-    def test_sleep_refuses_fallback_for_unsafe_cwd(self):
-        # Review R3: the cwd guard runs on the reverse transition only. In the Pi phase a cwd
-        # missing from the mirror legitimately fails its cd (exit 126) and stays on the Pi; on the
-        # reverse transition a session cwd that left desktop_path, an explicit cwd outside it, or a
-        # directory that exists only on the desktop must wake — /tmp and ~ exist on the Pi, so
-        # running there would touch the Pi's real filesystem outside the overlay.
-        note = str(self.desktop / "sub" / "note.txt")  # from-desktop in the desktop phase, from-mirror in the overlay
-        for case in ("left-workspace", "explicit-outside", "missing-from-mirror"):
-            with self.subTest(case=case):
-                env = self._new_pi_env(fresh_port=True)
-                env.execute("no_such_tool_xyz")  # onto the desktop
-                if case == "left-workspace":
-                    env.execute("cd /tmp")  # a desktop-phase cd carries over, unclamped
-                elif case == "missing-from-mirror":
-                    (self.desktop / "unannounced").mkdir()  # exists on the desktop, never announced
-                    env.execute(f"cd {self.desktop / 'unannounced'}")
-                self._desktop_sleeps(env)
-                before = self._wol_count()
-                res = env.execute(f"cat {note}", cwd="/tmp" if case == "explicit-outside" else "")
-                self.assertEqual(self._wol_count(), before + 1)  # woke; did not fall back to the Pi
-                self.assertIsNotNone(env._desktop)
-                self.assertEqual(res["returncode"], 0, res)
-                self.assertIn("from-desktop", res["output"])  # ran on the desktop, not on the Pi
-
-    def test_real_sshd_keepalive_detects_sleep_and_rewakes(self):
+    def test_real_sshd_keepalive_detects_a_dead_master_and_reconnects(self):
         # Real unprivileged sshd + real ssh ControlMaster; SIGSTOP of the session simulates sleep.
         sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.isfile("/usr/sbin/sshd") else "")
         real_ssh = shutil.which("ssh", path="/usr/bin:/bin")
@@ -1101,14 +1014,13 @@ class TestSleepwalk(_Base):
         _until(lambda: socket.create_connection(("127.0.0.1", self.port), timeout=0.1).close() or True, 5, "sshd")
         os.environ["SLEEPWALK_SSH_KEY"] = str(user_key)
         os.environ["SLEEPWALK_INHIBIT_EXEC"] = str(self.fakebin / "inhibit-exec")
-        self._set_wol(cmd=sshd_cmd)
-
-        desk = self._create(DesktopEnvironment)
+        desk = self._create()
         self.assertIn("before-sleep", desk.execute("echo before-sleep")["output"])
         self.assertIn("ServerAliveInterval=5", ssh_args_log.read_text())
         self.assertIn("ServerAliveCountMax=2", ssh_args_log.read_text())
 
-        # Freeze the active sshd session (existing TCP goes silent) and stop the listener (port closed).
+        # Freeze the active sshd session (existing TCP goes silent: a suspend and resume the master
+        # never noticed) and restart the listener, so the port answers but the master is dead.
         session_pids = _process_tree(sshd_proc.pid)[1:]
         self.assertTrue(session_pids, "expected live sshd session child for ControlMaster")
         with self.pid_file.open("a") as f:
@@ -1117,12 +1029,20 @@ class TestSleepwalk(_Base):
             os.kill(pid, signal.SIGSTOP)
         sshd_proc.kill()
         sshd_proc.wait(timeout=3)
+        sshd_proc = subprocess.Popen(
+            sshd_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(sshd_proc.wait)
+        with self.pid_file.open("a") as f:
+            f.write(f"{sshd_proc.pid}\n")
+        _until(lambda: socket.create_connection(("127.0.0.1", self.port), timeout=0.1).close() or True, 5, "sshd")
 
         t0 = time.monotonic()
-        res = desk.execute("echo after-wake", timeout=25)
+        res = desk.execute("echo after-resume", timeout=25)
         self.assertEqual(res["returncode"], 0, res)
-        self.assertIn("after-wake", res["output"])
-        self.assertEqual(self._wol_count(), 1)
+        self.assertIn("after-resume", res["output"])
+        self.assertEqual(self._wol_count(), 0)
         self.assertLess(time.monotonic() - t0, 20.0)
 
 
