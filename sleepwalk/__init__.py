@@ -32,10 +32,6 @@ from tools.environments.ssh import SSHEnvironment
 logger = logging.getLogger(__name__)
 
 _BG_RE = re.compile(r"\bnohup\b.*hermes_bg_")
-# The process registry's polls (they read /tmp/hermes_bg_* files) and kills (`kill -- -<pid>`) of a
-# background job: the job lives on the PC, so they never run on the Pi and never wake the PC.
-_BG_POKE_RE = re.compile(r"hermes_bg_|^kill -- -\d")
-_NOT_RUN = "[sleepwalk: not run, the desktop is asleep]"
 _NAME_RE = re.compile(r"[A-Za-z0-9._+\[-]+")
 try:  # Hermes ships PyYAML in some installs and only ruamel.yaml in others
     from yaml import safe_load as _yaml_load
@@ -105,10 +101,8 @@ _wake_lock = threading.Lock()
 _pi_commits = 0  # Pi commands that changed the mirror
 _pc_runs = 0  # PC commands started; a Pi command spawned before a bump is not committed
 _pc_active = 0  # PC commands running now; no Pi commit while any is
-_confirmed: tuple[str, int] | None = None  # (PC token, _pi_commits) the last barrier saw
+_confirmed: int | None = None  # _pi_commits the last barrier saw on the PC
 _unscanned: set[str] = set()  # committed mirror paths not yet announced to Syncthing
-# Changes on every PC reboot and every resume: a PC that slept may have missed what the Pi wrote.
-_PROBE = "cat /proc/sys/kernel/random/boot_id /sys/power/suspend_stats/success"
 
 
 def _shared_mount(path: str) -> bool:
@@ -345,19 +339,16 @@ class DesktopEnvironment(SSHEnvironment):
         return [*cmd, "env", *[a for n in names for a in ("-u", n)],
                 shlex.quote(self._cfg["inhibit_exec"]), "--"]
 
-    def probe(self) -> str | None:
-        """The PC's token, or None when the connection is dead; its stale ControlMaster
-        sockets are removed then, so the next ssh connects afresh."""
+    def probe(self) -> bool:
+        """Whether the connection is alive; when dead its stale ControlMaster sockets are
+        removed, so the next ssh connects afresh."""
         with contextlib.suppress(subprocess.TimeoutExpired):
-            res = self._run_ssh(_PROBE, timeout=15)
-            if res.returncode == 0 and len(lines := res.stdout.splitlines()) == 2 and all(lines):
-                return res.stdout
-            if res.returncode != 255:  # alive, but no usable token: one that never matches runs the barrier
-                return uuid.uuid4().hex
+            if self._run_ssh("true", timeout=15).returncode != 255:
+                return True
         for sock in self._control_sockets():
             with contextlib.suppress(OSError):
                 sock.unlink()
-        return None
+        return False
 
 
 class SleepwalkEnvironment(BaseEnvironment):
@@ -583,28 +574,16 @@ class SleepwalkEnvironment(BaseEnvironment):
             time.sleep(0.1)
         logger.warning("sleepwalk: memory cgroup %s outlived its command; left behind", cg)
 
-    def _mirror_stale(self) -> str:
-        """Why the mirror is behind the PC, '' when fresh. Syncthing failing is no reason to wake
-        the PC: it raises instead (a failed scan is retried before the next command)."""
-        if scan_error := _scan(self._cfg):
-            raise EnvironmentConnectionError(f"{scan_error}; not running on the Pi")
-        try:
-            need = _syncthing(self._cfg, "/rest/db/status")["needTotalItems"]
-        except (OSError, KeyError) as e:
-            raise EnvironmentConnectionError(f"Syncthing API unusable ({e}); not running on the Pi") from e
-        return f"mirror still needs {need} items" if need else ""
-
     def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
+        # The mirror is trusted to be fresh whenever the PC is down: every PC command holds an
+        # idle inhibitor, so the PC stays up a full idle timeout after it, long enough for
+        # Syncthing to push (docs/stateless-routing.md).
         res = self._run_pc(command, cwd, kwargs) if _ssh_up(self._cfg) else None
         woke = False
         if res is None:
             if _BG_RE.search(command):
                 why = "background command"
-            elif _BG_POKE_RE.search(command):
-                return {"output": _NOT_RUN, "returncode": 126}
             else:
-                why = self._mirror_stale()
-            if not why:
                 try:
                     # A command handed to the background mid-run could not be committed: keep it foreground.
                     res = super().execute(command, cwd=cwd, **{**kwargs, "yield_handler": None})
@@ -617,21 +596,16 @@ class SleepwalkEnvironment(BaseEnvironment):
                 raise EnvironmentConnectionError("the desktop went back to sleep right after waking; rerun the command")
         return self._with_note(res, "pc", kwargs, woke)
 
-    @staticmethod
-    def not_run(result: dict) -> bool:
-        """Hermes' hook for background polls: True when the poll never reached the job (PC asleep)."""
-        return result.get("returncode") == 126 and result.get("output") == _NOT_RUN
-
     def _run_pc(self, command: str, cwd: str, kwargs: dict[str, Any]) -> dict | None:
-        """Run on the PC after the barrier when one is due; None when the PC turned out asleep."""
+        """Run on the PC, after the barrier when the Pi committed since the last one; None when
+        the PC turned out asleep."""
         global _pc_runs, _pc_active, _confirmed
-        token = self._probe()
-        if token is None:
+        if not self._probe():
             return None
         with _lock:  # waits for a commit in flight, so the scan below includes its paths
             _pc_runs += 1
             _pc_active += 1
-            seen = (token, _pi_commits)
+            seen = _pi_commits
         try:
             if seen != _confirmed:
                 if scan_error := _scan(self._cfg):
@@ -651,20 +625,20 @@ class SleepwalkEnvironment(BaseEnvironment):
             with _lock:
                 _pc_active -= 1
 
-    def _probe(self) -> str | None:
-        """The PC's token; None when its SSH port closed since _ssh_up (it fell asleep)."""
+    def _probe(self) -> bool:
+        """Whether the PC runs commands; False when its SSH port closed since _ssh_up (it fell asleep)."""
         error = None
         for _ in range(2):  # a dead connection on an open port: retry once, freshly connected
             try:
                 with self._lock:
                     if self._desktop is None:
                         self._desktop = DesktopEnvironment(self._cfg, self.cwd, self.timeout)
-                if (token := self._desktop.probe()) is not None:
-                    return token
+                if self._desktop.probe():
+                    return True
             except EnvironmentConnectionError as e:
                 error = e
             if not _ssh_up(self._cfg):
-                return None
+                return False
         raise error or EnvironmentConnectionError(
             f"SSH to {self._cfg['ssh_host']}:{self._cfg['ssh_port']} fails although the port answers")
 

@@ -193,10 +193,8 @@ directly onto it. The design rationale is in [docs/stateless-routing.md](docs/st
 1. **Routing, per command:** a quick TCP connect to the desktop's SSH port. If it answers, the
    command runs on the desktop (4.), so the Pi never edits the mirror under a live desktop.
    Otherwise it runs on the Pi (2.), and moves to the desktop only when the Pi cannot take it.
-2. **On the Pi:**
-   - **Stale check:** `GET /rest/db/status?folder=…`; if `needTotalItems > 0` the mirror is behind
-     the desktop → wake it and run there (no local run). Syncthing unreachable or erroring (here
-     or in the scan before it) fails the command without waking anything.
+2. **On the Pi:** the mirror is trusted to be fresh — no Syncthing call before the command (why:
+   the end of 4.).
    - **Run:** `unshare --mount --propagation unchanged --pid --fork --kill-child` (as root; the
      container's AppArmor profile refuses `private`, which changes the propagation of `/`, so the
      plugin instead refuses to start if the mounts holding `desktop_path` or
@@ -229,7 +227,7 @@ directly onto it. The design rationale is in [docs/stateless-routing.md](docs/st
      truncated; dir modes are set after their children (read-only dirs). Then Syncthing is told exactly
      what changed: `POST /rest/db/scan?folder=…&sub=…` for each top-most changed path (no full
      rescan, no reliance on its watcher). A failed scan is reported in the output and retried
-     before the next Pi command and before the next desktop barrier.
+     with the next commit and before the next desktop barrier.
    - Interrupted, timed-out or signal-killed (negative exit code, e.g. Hermes' hard timeout) Pi
      commands are rolled back (upper discarded) and wake nothing; the output gets a note that the
      command's file changes were discarded.
@@ -239,10 +237,8 @@ directly onto it. The design rationale is in [docs/stateless-routing.md](docs/st
      are discarded with a note to rerun it. A desktop command bumps the counter under the commit
      lock, so it waits for an in-flight commit and its barrier scans that commit's paths.
    - Hermes `background=true` commands wake the desktop immediately; a Pi command is never handed
-     to the background mid-run (it couldn't be committed). The process registry's polls and kills
-     of a background job (they name `/tmp/hermes_bg_*`, or `kill -- -<pid>`) never run on the Pi
-     and never wake: with the desktop asleep they return a "not run" result that Hermes'
-     `not_run()` hook skips instead of reporting the job exited.
+     to the background mid-run (it couldn't be committed). The process registry's 2 s polls of a
+     job are ordinary commands; the job holds the desktop awake, so they reach it.
    - The wake is logged with the signal that tripped it: `command needs the desktop: command not
      found`, `exit 126`, `exit 127` or `OOM kill at memory_max …`.
 3. **Wake (one at a time):** run `wol_command` and wait for the desktop's SSH port (skipped when
@@ -255,18 +251,16 @@ directly onto it. The design rationale is in [docs/stateless-routing.md](docs/st
    jobs included), and `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` cleared for every command (`env -u`
    in front of the remote command — the snapshot bootstrap rides the same command, keeping them
    out of the snapshot — so CLIs like `agy` don't switch to remote behaviour. Before each command
-   a probe reads the desktop's *token* over SSH (`boot_id` plus the suspend counter
-   `/sys/power/suspend_stats/success`, so it changes on every reboot and resume; output other than
-   exactly those two lines counts as a token never seen, so the barrier runs). On exit 255 or
+   a cheap `true` probes the connection. On exit 255 or
    timeout, stale ControlMaster sockets are unlinked; if the SSH port is closed by then the desktop
    fell asleep and the command runs on the Pi instead (no wake), otherwise the probe is retried
    once over a fresh connection. The command itself runs once and is never re-run.
    - **Pi→desktop barrier, when due:** it costs seconds on a Pi, so it runs only when the
-     `(token, Pi commits)` pair differs from the one the last successful barrier saw — that is,
-     after the desktop resumed or rebooted, or after a Pi command committed changes (any
-     session). There is no desktop→Pi barrier: each desktop command holds an idle inhibitor, and
-     once it is released the desktop stays up a full idle timeout, long after Syncthing's watcher
-     has sent its changes. The barrier flushes pending scans, then waits until
+     Pi has committed changes (any session) since the last successful barrier; a desktop that
+     slept keeps what it had confirmed. There is no desktop→Pi barrier: each desktop command holds
+     an idle inhibitor, and once it is released the desktop stays up a full idle timeout, long
+     after Syncthing's watcher has sent its changes. (Exposed: a manual suspend right after an
+     edit, or the Pi's Syncthing down for longer than that timeout.) The barrier flushes pending scans, then waits until
      `GET /rest/db/completion?folder=…&device=<desktop_device_id>` reports `completion == 100` and
      nothing needed. `desktop_device_id` is checked first: it must not be the Pi Syncthing's own
      ID (`/rest/system/status` `myID`, whose completion is always 100) and must be in the folder's
@@ -359,12 +353,9 @@ scans propagate commits) for the barrier tests. Other tests use a tiny real HTTP
 - Non-public / protected Hermes internals:
   - `ProcessRegistry.spawn_via_env` command shape (`nohup ... hermes_bg_`) to detect
     `background=true` — **most fragile** (a format change silently breaks waking for background jobs).
-    Likewise the registry's poll (`log_delta_command`, naming `hermes_bg_*` files) and kill
-    (`kill -- -<pid>`) shapes, and the `not_run()` hook `process_registry_env_log.unreachable_tick`
-    calls to skip a poll that never reached the job.
   - `SSHEnvironment._build_ssh_command` (inject `ServerAlive*` options, `env -u` for the SSH
     session vars and `inhibit-exec --`)
-  - `SSHEnvironment._run_ssh` (pre-command token probe)
+  - `SSHEnvironment._run_ssh` (pre-command `true` probe)
   - `SSHEnvironment._control_sockets` (unlink stale ControlMaster sockets when the probe fails)
   - `tools.environments.base_output._popen_bash` (spawn `unshare` with Hermes' async stdin piping)
   - `BaseEnvironment._wait_for_process` (decide wake/commit and clean up overlay dirs; marked

@@ -222,7 +222,6 @@ class _Base(unittest.TestCase):
         sleepwalk._pi_commits = sleepwalk._pc_runs = 0
         sleepwalk._confirmed = None
         sleepwalk._unscanned.clear()
-        self.addCleanup(setattr, sleepwalk, "_PROBE", sleepwalk._PROBE)
 
         import agent.terminal_env_registry as reg
         self.provider = SleepwalkProvider()
@@ -315,7 +314,6 @@ class _Base(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(p, signal.SIGKILL)
         _until(lambda: not _ssh_up(env._cfg), 15, "desktop port closed")
-        sleepwalk._PROBE = f"echo boot; echo {uuid.uuid4().hex}"  # resuming changes the PC token
         flag = self.root / "sleep_flag"
         flag.write_text("1", encoding="utf-8")
         os.environ["FAKE_SSH_FAIL_ONCE"] = str(flag)
@@ -500,28 +498,28 @@ class TestSleepwalk(_Base):
         self.assertEqual((self.mirror / "sub" / "pi.txt").read_text(), "pi\n")  # committed on the Pi
         self.assertEqual(self._wol_count(), 0)
 
-    def test_barrier_runs_only_when_the_pc_resumed_or_the_pi_committed(self):
+    def test_barrier_runs_only_after_a_pi_commit(self):
         self._desktop_wakes()
         env = self._create()
         for _ in range(3):
             self.assertEqual(env.execute("true")["returncode"], 0)
         self.assertEqual(self.syncthing.completions, 1)  # the first PC command only
-        sleepwalk._PROBE = "echo boot; echo resumed"  # a new PC token: rebooted or resumed
-        for _ in range(2):
-            env.execute("true")
-        self.assertEqual(self.syncthing.completions, 2)
         self._desktop_sleeps(env)
         env.execute("cat hello.txt")  # changes nothing on the Pi: no barrier owed for it
+        os.environ.pop("FAKE_SSH_FAIL_ONCE")
+        self._desktop_wakes()  # a sleep alone owes no barrier: the PC kept what it had
+        env.execute("true")
+        self.assertEqual(self.syncthing.completions, 1)
+        self._desktop_sleeps(env)
         env.execute("echo pi > pi.txt")
         os.environ.pop("FAKE_SSH_FAIL_ONCE")
-        sleepwalk._PROBE = "echo boot; echo resumed"  # the same token: only the Pi commit makes the barrier due
         self._desktop_wakes()
         for _ in range(2):
             env.execute("true")
-        self.assertEqual(self.syncthing.completions, 3)
+        self.assertEqual(self.syncthing.completions, 2)
         # Another session shares the confirmation: nothing changed, no barrier.
         self.assertIn("pi", self._create().execute("cat pi.txt")["output"])
-        self.assertEqual(self.syncthing.completions, 3)
+        self.assertEqual(self.syncthing.completions, 2)
         self.assertEqual(self._wol_count(), 0)
 
     def test_probe_that_finds_the_pc_asleep_runs_on_the_pi(self):
@@ -836,15 +834,17 @@ class TestSleepwalk(_Base):
         self.assertEqual(self.syncthing.scans, [])
         self.assertEqual(self._active_env(tid).cwd, str(self.desktop))
 
-    def test_syncthing_unreachable_never_runs_command(self):
+    def test_syncthing_unreachable_still_runs_on_the_pi(self):
+        # The Pi trusts its mirror; a Syncthing outage only delays the announcement, which is
+        # reported and retried, and is no reason to wake the PC.
         os.environ["SLEEPWALK_SYNCTHING_URL"] = f"http://127.0.0.1:{_free_port()}"
-        os.environ["SLEEPWALK_SYNC_WAIT_TIMEOUT"] = "2"
         env = self._new_pi_env()
-        with self.assertRaisesRegex(EnvironmentConnectionError, "Syncthing API unusable.*not running on the Pi"):
-            env.execute("echo ran > ran.txt")
-        self.assertEqual(self._wol_count(), 0)  # a Syncthing outage is no reason to wake the PC
-        self.assertFalse((self.mirror / "ran.txt").exists())
-        self.assertFalse((self.desktop / "ran.txt").exists())
+        res = env.execute("echo ran > ran.txt")
+        self.assertEqual(res["returncode"], 0, res)
+        self.assertIn("Syncthing scan failed", res["output"])
+        self.assertEqual((self.mirror / "ran.txt").read_text(), "ran\n")
+        self.assertEqual(sleepwalk._unscanned, {"ran.txt"})
+        self.assertEqual(self._wol_count(), 0)
 
     def test_concurrent_switching_calls_switch_once(self):
         self._set_wol(delay=0.2)
@@ -872,26 +872,6 @@ class TestSleepwalk(_Base):
         self.assertIn("from-desktop", wait_res.get("output", ""))
         self.assertIn("hermes_bg_", self.inhibit_log.read_text())
 
-    def test_background_job_polls_never_run_on_the_pi_or_wake(self):
-        from tools.process_registry import process_registry
-        from tools.terminal_tool import terminal_tool
-
-        tid = "sw-bg-poll"
-        res = json.loads(terminal_tool(command="sleep 2; echo done; exit 3", background=True, task_id=tid))
-        self.assertEqual(self._wol_count(), 1)  # the spawn needs the PC
-        env = self._active_env(tid)
-        self._desktop_sleeps(env)
-        os.environ.pop("FAKE_SSH_FAIL_ONCE")
-        # The job exits while the port is closed. Both machines share /tmp in the tests, so a poll
-        # run on the Pi would read that exit; it must report "not run" instead.
-        self.assertTrue(env.not_run(env.execute("kill -- -999999 2>/dev/null", cwd="/")))
-        time.sleep(5)  # polls run every 2 s
-        self.assertFalse(process_registry.get(res["session_id"]).exited)
-        self._desktop_wakes()
-        wait_res = process_registry.wait(res["session_id"], timeout=15)
-        self.assertEqual(wait_res.get("exit_code"), 3, wait_res)
-        self.assertIn("done", wait_res.get("output", ""))
-        self.assertEqual(self._wol_count(), 1)
 
     def test_pi_commit_refused_while_another_session_runs_on_the_pc(self):
         self._desktop_wakes()
@@ -978,7 +958,7 @@ class TestSleepwalk(_Base):
         self.assertEqual(desk.execute("true")["returncode"], 0)  # barrier passed once
         good_url, ran = desk._cfg["syncthing_url"], self.root / "ran"
         desk._cfg.update(syncthing_url=f"http://127.0.0.1:{_free_port()}", sync_wait_timeout=1)
-        sleepwalk._PROBE = "echo boot; echo resumed"  # the PC resumed: the barrier is due again
+        sleepwalk._pi_commits += 1  # as if the Pi committed meanwhile: the barrier is due again
         for _ in range(2):  # the barrier fails, then the next command must retry it
             with self.assertRaisesRegex(EnvironmentConnectionError, "stale desktop"):
                 desk.execute(f"echo x >> {ran}")
@@ -1212,20 +1192,6 @@ class TestSyncthingBarriers(_Base):
         self.assertIn("new\ndeep\n", res["output"])
         self.assertNotIn("hello.txt", res["output"])
         self.assertIsNotNone(env._desktop)
-
-    def test_stale_mirror_switches_to_desktop(self):
-        # An unscanned local file of the same name blocks the Pi's pull ("modified but not rescanned").
-        (self.mirror / "sub" / "late.txt").write_text("unscanned-on-pi\n", encoding="utf-8")
-        (self.desktop / "sub" / "late.txt").write_text("late-from-desktop\n", encoding="utf-8")
-        self.desk.api("/rest/db/scan", "POST", folder=self.folder, sub="sub/late.txt")
-        _until(lambda: self.pi.api("/rest/db/status", folder=self.folder)["needTotalItems"] > 0, 30, "pi needs item")
-
-        env = self._new_pi_env()
-        res = env.execute("cat sub/late.txt")
-        self.assertEqual(res["returncode"], 0, res)
-        self.assertIn("late-from-desktop", res["output"])
-        self.assertGreater(self.pi.api("/rest/db/status", folder=self.folder)["needTotalItems"], 0)
-        self.assertEqual(self._wol_count(), 1)
 
     def test_desktop_device_id_must_be_a_shared_remote(self):
         os.environ["SLEEPWALK_SYNC_WAIT_TIMEOUT"] = "3"
