@@ -24,6 +24,7 @@ from urllib.parse import quote
 import requests
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
+from pm.user_facing import user_facing_path
 from tools.environments.base import BaseEnvironment, EnvironmentConnectionError
 from tools.environments.base_output import _popen_bash
 from tools.environments.ssh import SSHEnvironment
@@ -451,7 +452,9 @@ class PiEnvironment(BaseEnvironment):
                 if _shared_mount(p):
                     raise EnvironmentConnectionError(f"{p} is on a shared mount; overlays would leak out")
         self._env = {
-            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "HOME": home, "TMPDIR": self.get_temp_dir(),
+            # Like the stock local terminal: the system's tools before Hermes' managed copies.
+            "PATH": f"{bin_dir}:{user_facing_path(os.environ.get('PATH', ''))}",
+            "HOME": home, "TMPDIR": self.get_temp_dir(),
             "LANG": os.environ.get("LANG", "C.UTF-8"), "BASH_ENV": str(env_sh),
         }
         self._note = (

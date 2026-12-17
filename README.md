@@ -345,5 +345,7 @@ scans propagate commits) for the barrier tests. Other tests use a tiny real HTTP
     `execute()` `yield_handler` kwarg (dropped in Pi phase) and `bounded_capture` kwarg (the phase
     notes ride on terminal-tool commands only; file-op probes parse a clean output)
   - `BaseEnvironment._run_bash` and `get_temp_dir` (documented subclass hooks)
+  - `pm.user_facing.user_facing_path` (Pi PATH ordered like the stock local terminal: system
+    tools before Hermes' managed Python/Node copies)
   - `tools.environments.ssh.SSHEnvironment` (subclassed for desktop execution)
   - `tools.environments.base.EnvironmentConnectionError` (wake, barrier and commit failures)
