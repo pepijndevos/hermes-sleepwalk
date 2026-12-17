@@ -261,8 +261,9 @@ class _Base(unittest.TestCase):
         from tools.terminal_tool import _active_environments, _resolve_container_task_id
         return _active_environments[_resolve_container_task_id(task_id)]
 
-    def _create(self, cls: type, cwd: str | None = None):
-        env = self.provider.create_environment(cwd=str(self.desktop) if cwd is None else cwd, timeout=30)
+    def _create(self, cls: type, cwd: str | None = None, task_id: str = "default"):
+        env = self.provider.create_environment(
+            cwd=str(self.desktop) if cwd is None else cwd, timeout=30, task_id=task_id)
         self._extra_envs.append(env)
         self.assertIsInstance(env, cls)
         return env
@@ -587,7 +588,8 @@ class TestSleepwalk(_Base):
         self.assertFalse((self.mirror / "second.txt").exists())  # written on the desktop, not committed
         t = json.loads(terminal_tool(command="cat second.txt", task_id=tid))
         self.assertEqual(t["exit_code"], 0, t)
-        self.assertTrue(t["output"].startswith("[PC awoken, files synced, session continues on PC]\n"), t)
+        # The PC was already up (no WoL above): the note must not claim this session woke it.
+        self.assertTrue(t["output"].startswith("[PC awake, files synced, session continues on PC]\n"), t)
         t = json.loads(terminal_tool(command="true", task_id=tid))
         self.assertNotIn("[PC", t["output"])
 
@@ -613,6 +615,47 @@ class TestSleepwalk(_Base):
         self.assertTrue(res["output"].startswith("[PC asleep, back on the Pi]\n"), res)
         res = env.execute("true", bounded_capture=True)
         self.assertNotIn("[PC", res["output"])
+
+    def test_temp_dir_is_one_path_on_both_sides(self):
+        # Hermes asks get_temp_dir() before a command and may run that command on the desktop
+        # (execute_code stages its sandbox this way). A Pi-only path made the desktop's mkdir fail.
+        pi = self._new_pi_env()
+        self.assertEqual(pi.execute("echo $TMPDIR")["output"].strip(), pi.get_temp_dir())
+        self._open_port()
+        desk = self._create(DesktopEnvironment)
+        self.assertEqual(pi.get_temp_dir(), desk.get_temp_dir())
+
+    def test_every_wake_is_logged_with_task_and_reason(self):
+        # The desktop was up already: a switch, but no wake to log, and no claim of one.
+        pi = self._create(PiEnvironment, task_id="chat-41")
+        srv = self._open_port()
+        with self.assertLogs("sleepwalk", "INFO") as logs:
+            res = pi.execute("true", bounded_capture=True)
+        self.assertFalse([line for line in logs.output if "waking the desktop" in line], logs.output)
+        self.assertTrue(res["output"].startswith("[PC awake, files synced, session continues on PC]\n"), res)
+        srv.close()
+
+        # A Pi command that needs the desktop: one wake, logged with the task and the reason.
+        self._set_wol(_free_port())
+        pi = self._create(PiEnvironment, task_id="chat-42")
+        with self.assertLogs("sleepwalk", "INFO") as logs:
+            pi.execute("no_such_tool_xyz")
+        wakes = [line for line in logs.output if "waking the desktop" in line]
+        self.assertEqual(len(wakes), 1, logs.output)
+        self.assertIn("chat-42", wakes[0])
+        self.assertIn("command needs the desktop", wakes[0])
+
+        # A PC-born session finding the PC asleep wakes it: logged, and announced in the output.
+        desk = self._create(DesktopEnvironment, task_id="chat-43")
+        desk.execute("true", bounded_capture=True)  # consume the PC-born note
+        self._desktop_sleeps(pi)
+        with self.assertLogs("sleepwalk", "INFO") as logs:
+            res = desk.execute("echo back", bounded_capture=True)
+        wakes = [line for line in logs.output if "waking the desktop" in line]
+        self.assertEqual(len(wakes), 1, logs.output)
+        self.assertIn("chat-43", wakes[0])
+        self.assertTrue(res["output"].startswith("[PC was asleep, woken to run this]\n"), res)
+        self.assertEqual(self._wol_count(), 2)
 
     def test_desktop_born_session_is_announced_once(self):
         self._open_port()

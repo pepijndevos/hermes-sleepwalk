@@ -135,7 +135,8 @@ Every setting can also be given as a `SLEEPWALK_<NAME>` environment variable, an
 conversation on.
 
 **Credentials for the Pi.** Pi commands get a clean environment (`PATH`, `HOME`, `TMPDIR`,
-`LANG`) with `HOME=pi_home`. Hermes' own environment variables such as `GH_TOKEN` don't reach
+`LANG`) with `HOME=pi_home`. `TMPDIR` is `/tmp`, the same path as on the desktop: Hermes stages
+files under the environment's temp dir and may run the next command on either side. Hermes' own environment variables such as `GH_TOKEN` don't reach
 them. Log in once with that home:
 
 ```sh
@@ -241,7 +242,10 @@ The rest of this README is the detailed design, for the curious and for contribu
    - Hermes `background=true` commands switch immediately; a Pi command is never handed to the
      background mid-run (it couldn't be committed).
 3. **Switch (under a lock, once):** flush pending scans, run `wol_command`, wait for the desktop's
-   SSH port (skipped when it already answers), swap in the desktop environment.
+   SSH port (skipped when it already answers), swap in the desktop environment. Every WoL is
+   logged at INFO (`sleepwalk: waking the desktop for task <id>: <reason>`), so an unexpected
+   wake can be traced to its session; the switch note says "awoken" only when this session
+   actually woke the PC, "awake" when it was up already.
 4. **Desktop phase (SSH):** Hermes' `SSHEnvironment` with `sync_files=False`, `persistent=False`,
    `-o ServerAliveInterval=5 -o ServerAliveCountMax=2`, every SSH command prefixed with
    `inhibit-exec --` so logind holds an `idle` block inhibitor for the entire process tree (`nohup`
@@ -249,8 +253,9 @@ The rest of this README is the detailed design, for the curious and for contribu
    in front of the remote command — the snapshot bootstrap rides the same command, keeping them
    out of the snapshot — so CLIs like `agy` don't switch to remote behaviour. Before each command
    (under a lock) a cheap `true` runs over SSH; on exit 255 or
-   timeout, stale ControlMaster sockets are unlinked and, if the SSH port is closed, WoL runs. The
-   command itself runs once and is never re-run.
+   timeout, stale ControlMaster sockets are unlinked and, if the SSH port is closed, WoL runs
+   (logged, and announced in that command's output). The command itself runs once and is never
+   re-run.
    - **Pi→desktop barrier:** before the first desktop command, after any reconnect and after a failed barrier, wait until
      `GET /rest/db/completion?folder=…&device=<desktop_device_id>` reports `completion == 100` and
      nothing needed. `desktop_device_id` is checked first: it must not be the Pi Syncthing's own

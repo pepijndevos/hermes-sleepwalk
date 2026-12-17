@@ -148,9 +148,13 @@ def _ssh_up(cfg: dict[str, Any], timeout: float = 0.5) -> bool:
         return False
 
 
-def _ensure_awake(cfg: dict[str, Any]) -> None:
+def _ensure_awake(cfg: dict[str, Any], task_id: str, why: str) -> bool:
+    """Wake the desktop unless its SSH port already answers; returns whether it had to.
+    Every wake is logged with the session and the reason: a PC that wakes for no visible
+    reason is otherwise impossible to trace back."""
     if _ssh_up(cfg):
-        return
+        return False
+    logger.info("sleepwalk: waking the desktop for task %s: %s", task_id or "?", why)
     if cfg["wol_command"]:
         res = subprocess.run(cfg["wol_command"], shell=True, capture_output=True, text=True, timeout=30)
         if res.returncode != 0:
@@ -159,7 +163,7 @@ def _ensure_awake(cfg: dict[str, Any]) -> None:
     deadline = time.monotonic() + max(1, cfg["ssh_wait_timeout"])
     while (left := deadline - time.monotonic()) > 0:
         if _ssh_up(cfg, min(1.0, max(0.1, left))):
-            return
+            return True
         time.sleep(0.2)
     raise EnvironmentConnectionError(
         f"SSH {cfg['ssh_host']}:{cfg['ssh_port']} unreachable after {cfg['ssh_wait_timeout']}s"
@@ -302,8 +306,10 @@ class DesktopEnvironment(SSHEnvironment):
     # and the snapshot bootstrap rides the same command, so they never enter the snapshot either.
     _SSH_SESSION_VARS = "SSH_CONNECTION SSH_CLIENT SSH_TTY"
 
-    def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int, fall_back: bool = False) -> None:
+    def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int, fall_back: bool = False,
+                 task_id: str = "") -> None:
         self._cfg = cfg
+        self._task_id = task_id
         self._wake_lock = threading.Lock()
         self._synced = False
         # Set only by PiEnvironment._switch: its owner may take the session back when we sleep, so a
@@ -362,7 +368,8 @@ class DesktopEnvironment(SSHEnvironment):
                 # one, so a transient blip does not hand the session back to a desktop that is awake.
                 if self._fall_back and not _ssh_up(self._cfg):
                     raise _DesktopAsleep(self)
-                _ensure_awake(self._cfg)
+                if _ensure_awake(self._cfg, self._task_id, "the PC fell asleep under a PC-born session"):
+                    self._note = "[PC was asleep, woken to run this]"
             if not self._synced:
                 _wait_desktop_synced(self._cfg)
                 self._synced = True
@@ -383,8 +390,9 @@ class PiEnvironment(BaseEnvironment):
 
     cleanup_stops_processes = False
 
-    def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int) -> None:
+    def __init__(self, cfg: dict[str, Any], cwd: str, timeout: int, task_id: str = "") -> None:
         self._cfg = cfg
+        self._task_id = task_id
         self._desktop: DesktopEnvironment | None = None
         self._lock = threading.RLock()
         self._commit_lock = threading.Lock()  # concurrent commands: one commit at a time
@@ -433,7 +441,6 @@ class PiEnvironment(BaseEnvironment):
 
         bin_dir, env_sh = self._work_root / "bin", self._work_root / "env.sh"
         bin_dir.mkdir()
-        (self._work_root / "tmp").mkdir()
         env_sh.write_text(_BASH_ENV, encoding="utf-8")
         self._install_stubs(bin_dir, cfg["stubs"])
 
@@ -454,6 +461,8 @@ class PiEnvironment(BaseEnvironment):
         self._env = {
             # Like the stock local terminal: the system's tools before Hermes' managed copies.
             "PATH": f"{bin_dir}:{user_facing_path(os.environ.get('PATH', ''))}",
+            # The base class's /tmp, deliberately: Hermes stages files under get_temp_dir() and
+            # may run the next command on the desktop, so the path must exist on both sides.
             "HOME": home, "TMPDIR": self.get_temp_dir(),
             "LANG": os.environ.get("LANG", "C.UTF-8"), "BASH_ENV": str(env_sh),
         }
@@ -484,9 +493,6 @@ class PiEnvironment(BaseEnvironment):
                 raise EnvironmentConnectionError(f"invalid stub pattern {pattern!r}")
         for name in sorted(names):
             os.symlink(stub, bin_dir / name)
-
-    def get_temp_dir(self) -> str:
-        return str(self._work_root / "tmp")
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120, stdin_data: str | None = None):
         cmd_dir, mirror = Path(tempfile.mkdtemp(prefix="cmd-", dir=self._work_root)), self._cfg["mirror_dir"]
@@ -627,18 +633,20 @@ class PiEnvironment(BaseEnvironment):
             return f"Syncthing API unusable: {e}"
         return f"mirror still needs {need} items" if need else ""
 
-    def _switch(self) -> DesktopEnvironment:
+    def _switch(self, why: str) -> DesktopEnvironment:
         # Lock order: _commit_lock, then _lock. Waits for an in-flight commit (its paths are then scanned
         # below); commits that finish later are discarded.
         with self._commit_lock, self._lock:
             if self._desktop is None:
                 if scan_error := self._scan():
                     raise EnvironmentConnectionError(f"{scan_error}; not switching to a stale desktop")
-                _ensure_awake(self._cfg)
+                woke = _ensure_awake(self._cfg, self._task_id, why)
                 self._desktop = DesktopEnvironment(
-                    self._cfg, cwd=self.cwd, timeout=self.timeout, fall_back=True)
+                    self._cfg, cwd=self.cwd, timeout=self.timeout, fall_back=True, task_id=self._task_id)
                 self._gen += 1
-                self._note = "[PC awoken, files synced, session continues on PC]"  # voids the Pi-phase note
+                # Voids the Pi-phase note. Says who woke the PC: when it was up already, someone else did.
+                self._note = ("[PC awoken, files synced, session continues on PC]" if woke
+                              else "[PC awake, files synced, session continues on PC]")
             return self._desktop
 
     def _detach_desktop(self, desktop: DesktopEnvironment) -> None:
@@ -693,9 +701,13 @@ class PiEnvironment(BaseEnvironment):
                 returning = self._desktop is None  # another command may have switched to a new desktop already
         # The cwd guard belongs to the reverse transition only: a desktop-phase `cd /tmp` carries over
         # into self.cwd, and on the Pi that directory is the Pi's real filesystem, outside the overlay.
-        if self._desktop is None and not _BG_RE.search(command) and (not returning or self._can_return_cwd(cwd)):
-            reason = self._why_not_pi()
-            if not reason:
+        reason = ""  # stays empty only when another command already switched the session
+        if self._desktop is None:
+            if _BG_RE.search(command):
+                reason = "background command"
+            elif returning and not self._can_return_cwd(cwd):
+                reason = "cwd outside the mirror"
+            elif not (reason := self._why_not_pi()):
                 try:
                     # A command handed to the background mid-run could not be committed: keep it foreground.
                     res = super().execute(command, cwd=cwd, **{**kwargs, "yield_handler": None})
@@ -706,7 +718,7 @@ class PiEnvironment(BaseEnvironment):
                     reason = "command needs the desktop"
             logger.info("sleepwalk: switching to desktop: %s", reason)
         try:
-            return self._run_desktop(command, cwd, **kwargs)
+            return self._run_desktop(command, cwd, reason, **kwargs)
         except _DesktopAsleep as asleep:
             # The desktop the session just switched to failed both probes: it went back to sleep
             # mid-handshake. That is a flap, not a sleep the Pi can take back — say so plainly
@@ -716,8 +728,8 @@ class PiEnvironment(BaseEnvironment):
                 "the desktop went back to sleep while the session switched to it; rerun the command"
             )
 
-    def _run_desktop(self, command: str, cwd: str, **kwargs: Any) -> dict:
-        desktop = self._switch()
+    def _run_desktop(self, command: str, cwd: str, why: str = "", **kwargs: Any) -> dict:
+        desktop = self._switch(why)
         res = desktop.execute(command, cwd=cwd or self.cwd, **kwargs)
         self.cwd = desktop.cwd
         if note := self._take_note(kwargs):  # set by _switch under its lock: shown exactly once
@@ -754,8 +766,8 @@ class SleepwalkProvider(TerminalEnvironmentProvider):
     def create_environment(self, *, cwd: str, timeout: int, task_id: str = "default", **kwargs: Any):
         cfg = _load_cfg(self._ctx)
         if _ssh_up(cfg):
-            return DesktopEnvironment(cfg, cwd or cfg["desktop_path"], timeout)
-        return PiEnvironment(cfg, cwd, timeout)
+            return DesktopEnvironment(cfg, cwd or cfg["desktop_path"], timeout, task_id=task_id)
+        return PiEnvironment(cfg, cwd, timeout, task_id=task_id)
 
 
 def register(ctx: Any) -> None:
