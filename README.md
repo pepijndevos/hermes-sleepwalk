@@ -195,8 +195,8 @@ directly onto it. The design rationale is in [docs/stateless-routing.md](docs/st
    Otherwise it runs on the Pi (2.), and moves to the desktop only when the Pi cannot take it.
 2. **On the Pi:**
    - **Stale check:** `GET /rest/db/status?folder=…`; if `needTotalItems > 0` the mirror is behind
-     the desktop → wake it and run there (no local run). Syncthing unreachable or erroring counts
-     as stale.
+     the desktop → wake it and run there (no local run). Syncthing unreachable or erroring (here
+     or in the scan before it) fails the command without waking anything.
    - **Run:** `unshare --mount --propagation unchanged --pid --fork --kill-child` (as root; the
      container's AppArmor profile refuses `private`, which changes the propagation of `/`, so the
      plugin instead refuses to start if the mounts holding `desktop_path` or
@@ -234,12 +234,17 @@ directly onto it. The design rationale is in [docs/stateless-routing.md](docs/st
      commands are rolled back (upper discarded) and wake nothing; the output gets a note that the
      command's file changes were discarded.
    - **Desktop used meanwhile:** a process-wide counter of desktop commands (any session) is
-     read when a Pi command starts. If it moved by commit time, or the desktop's SSH port answers
-     then, the command is not committed: its changes are discarded with a note to rerun it. A
-     desktop command bumps the counter under the commit lock, so it waits for an in-flight commit
-     and its barrier scans that commit's paths.
+     read when a Pi command starts. If it moved by commit time, a desktop command is still
+     running, or the desktop's SSH port answers then, the command is not committed: its changes
+     are discarded with a note to rerun it. A desktop command bumps the counter under the commit
+     lock, so it waits for an in-flight commit and its barrier scans that commit's paths.
    - Hermes `background=true` commands wake the desktop immediately; a Pi command is never handed
-     to the background mid-run (it couldn't be committed).
+     to the background mid-run (it couldn't be committed). The process registry's polls and kills
+     of a background job (they name `/tmp/hermes_bg_*`, or `kill -- -<pid>`) never run on the Pi
+     and never wake: with the desktop asleep they return a "not run" result that Hermes'
+     `not_run()` hook skips instead of reporting the job exited.
+   - The wake is logged with the signal that tripped it: `command needs the desktop: command not
+     found`, `exit 126`, `exit 127` or `OOM kill at memory_max …`.
 3. **Wake (one at a time):** run `wol_command` and wait for the desktop's SSH port (skipped when
    it already answers). Every WoL is logged at INFO (`sleepwalk: waking the desktop for task
    <id>: <reason>`), so an unexpected wake can be traced to its session.
@@ -251,7 +256,8 @@ directly onto it. The design rationale is in [docs/stateless-routing.md](docs/st
    in front of the remote command — the snapshot bootstrap rides the same command, keeping them
    out of the snapshot — so CLIs like `agy` don't switch to remote behaviour. Before each command
    a probe reads the desktop's *token* over SSH (`boot_id` plus the suspend counter
-   `/sys/power/suspend_stats/success`, so it changes on every reboot and resume). On exit 255 or
+   `/sys/power/suspend_stats/success`, so it changes on every reboot and resume; output other than
+   exactly those two lines counts as a token never seen, so the barrier runs). On exit 255 or
    timeout, stale ControlMaster sockets are unlinked; if the SSH port is closed by then the desktop
    fell asleep and the command runs on the Pi instead (no wake), otherwise the probe is retried
    once over a fresh connection. The command itself runs once and is never re-run.
@@ -271,7 +277,10 @@ directly onto it. The design rationale is in [docs/stateless-routing.md](docs/st
    session's previous one: `[PC asleep: running on the Pi; exit 126/127/137 wakes it]` (no `137`
    with `memory_max: 0`), `[PC awake: running on the PC]`, or `[PC woken for this command]` when
    this command sent the WoL. A note earned by a file-tool call waits for the next terminal
-   command; file tools parse a clean output.
+   command (a wake it caused reads `[PC woken (by an earlier call)]`); file tools parse a clean
+   output.
+6. **cwd:** one session cwd. A command in it (or with no cwd) hands it to the desktop and takes the
+   desktop's cwd back; a one-off cwd (a background poll's `/`) runs there and changes neither.
 
 ## Caveats
 
@@ -350,6 +359,9 @@ scans propagate commits) for the barrier tests. Other tests use a tiny real HTTP
 - Non-public / protected Hermes internals:
   - `ProcessRegistry.spawn_via_env` command shape (`nohup ... hermes_bg_`) to detect
     `background=true` — **most fragile** (a format change silently breaks waking for background jobs).
+    Likewise the registry's poll (`log_delta_command`, naming `hermes_bg_*` files) and kill
+    (`kill -- -<pid>`) shapes, and the `not_run()` hook `process_registry_env_log.unreachable_tick`
+    calls to skip a poll that never reached the job.
   - `SSHEnvironment._build_ssh_command` (inject `ServerAlive*` options, `env -u` for the SSH
     session vars and `inhibit-exec --`)
   - `SSHEnvironment._run_ssh` (pre-command token probe)

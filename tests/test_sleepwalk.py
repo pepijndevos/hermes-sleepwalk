@@ -76,6 +76,7 @@ class _FixedSyncthing(ThreadingHTTPServer):
     def __init__(self):
         self.scans: list[str] = []
         self.completions = 0  # one per barrier attempt that reached the completion check
+        self.requests: list[str] = []  # "scan:<sub>" and "completion", in arrival order
 
         class Handler(BaseHTTPRequestHandler):
             def _reply(self, obj):
@@ -86,14 +87,18 @@ class _FixedSyncthing(ThreadingHTTPServer):
                 self.wfile.write(body)
 
             def do_GET(self):
-                self.server.completions += urllib.parse.urlparse(self.path).path == "/rest/db/completion"
+                if urllib.parse.urlparse(self.path).path == "/rest/db/completion":
+                    self.server.completions += 1
+                    self.server.requests.append("completion")
                 self._reply({
                     "/rest/db/status": {"needTotalItems": 0}, "/rest/system/status": {"myID": "PI"},
                     "/rest/config/folders/code": {"devices": [{"deviceID": "PI"}, {"deviceID": "DESKTOP"}]},
                 }.get(urllib.parse.urlparse(self.path).path, {"completion": 100, "needItems": 0, "needDeletes": 0}))
 
             def do_POST(self):
-                self.server.scans += urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("sub", [])
+                subs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("sub", [])
+                self.server.scans += subs
+                self.server.requests += [f"scan:{s}" for s in subs]
                 self._reply({})
 
             def log_message(self, *args):
@@ -310,7 +315,7 @@ class _Base(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(p, signal.SIGKILL)
         _until(lambda: not _ssh_up(env._cfg), 15, "desktop port closed")
-        sleepwalk._PROBE = f"echo {uuid.uuid4().hex}"  # resuming changes the PC token
+        sleepwalk._PROBE = f"echo boot; echo {uuid.uuid4().hex}"  # resuming changes the PC token
         flag = self.root / "sleep_flag"
         flag.write_text("1", encoding="utf-8")
         os.environ["FAKE_SSH_FAIL_ONCE"] = str(flag)
@@ -501,7 +506,7 @@ class TestSleepwalk(_Base):
         for _ in range(3):
             self.assertEqual(env.execute("true")["returncode"], 0)
         self.assertEqual(self.syncthing.completions, 1)  # the first PC command only
-        sleepwalk._PROBE = "echo resumed"  # a new PC token: rebooted or resumed
+        sleepwalk._PROBE = "echo boot; echo resumed"  # a new PC token: rebooted or resumed
         for _ in range(2):
             env.execute("true")
         self.assertEqual(self.syncthing.completions, 2)
@@ -509,7 +514,7 @@ class TestSleepwalk(_Base):
         env.execute("cat hello.txt")  # changes nothing on the Pi: no barrier owed for it
         env.execute("echo pi > pi.txt")
         os.environ.pop("FAKE_SSH_FAIL_ONCE")
-        sleepwalk._PROBE = "echo resumed"  # the same token: only the Pi commit makes the barrier due
+        sleepwalk._PROBE = "echo boot; echo resumed"  # the same token: only the Pi commit makes the barrier due
         self._desktop_wakes()
         for _ in range(2):
             env.execute("true")
@@ -706,7 +711,7 @@ class TestSleepwalk(_Base):
         wakes = [line for line in logs.output if "waking the desktop" in line]
         self.assertEqual(len(wakes), 1, logs.output)
         self.assertIn("chat-42", wakes[0])
-        self.assertIn("command needs the desktop", wakes[0])
+        self.assertIn("command needs the desktop: command not found", wakes[0])
         self.assertEqual(self._wol_count(), 1)
 
     def test_desktop_commands_do_not_see_ssh_session_vars(self):
@@ -835,9 +840,9 @@ class TestSleepwalk(_Base):
         os.environ["SLEEPWALK_SYNCTHING_URL"] = f"http://127.0.0.1:{_free_port()}"
         os.environ["SLEEPWALK_SYNC_WAIT_TIMEOUT"] = "2"
         env = self._new_pi_env()
-        with self.assertRaisesRegex(EnvironmentConnectionError, "stale desktop"):
+        with self.assertRaisesRegex(EnvironmentConnectionError, "Syncthing API unusable.*not running on the Pi"):
             env.execute("echo ran > ran.txt")
-        self.assertEqual(self._wol_count(), 1)  # stale -> woke the desktop, then refused to run there
+        self.assertEqual(self._wol_count(), 0)  # a Syncthing outage is no reason to wake the PC
         self.assertFalse((self.mirror / "ran.txt").exists())
         self.assertFalse((self.desktop / "ran.txt").exists())
 
@@ -866,6 +871,79 @@ class TestSleepwalk(_Base):
         self.assertEqual(wait_res.get("exit_code"), 0, wait_res)
         self.assertIn("from-desktop", wait_res.get("output", ""))
         self.assertIn("hermes_bg_", self.inhibit_log.read_text())
+
+    def test_background_job_polls_never_run_on_the_pi_or_wake(self):
+        from tools.process_registry import process_registry
+        from tools.terminal_tool import terminal_tool
+
+        tid = "sw-bg-poll"
+        res = json.loads(terminal_tool(command="sleep 2; echo done; exit 3", background=True, task_id=tid))
+        self.assertEqual(self._wol_count(), 1)  # the spawn needs the PC
+        env = self._active_env(tid)
+        self._desktop_sleeps(env)
+        os.environ.pop("FAKE_SSH_FAIL_ONCE")
+        # The job exits while the port is closed. Both machines share /tmp in the tests, so a poll
+        # run on the Pi would read that exit; it must report "not run" instead.
+        self.assertTrue(env.not_run(env.execute("kill -- -999999 2>/dev/null", cwd="/")))
+        time.sleep(5)  # polls run every 2 s
+        self.assertFalse(process_registry.get(res["session_id"]).exited)
+        self._desktop_wakes()
+        wait_res = process_registry.wait(res["session_id"], timeout=15)
+        self.assertEqual(wait_res.get("exit_code"), 3, wait_res)
+        self.assertIn("done", wait_res.get("output", ""))
+        self.assertEqual(self._wol_count(), 1)
+
+    def test_pi_commit_refused_while_another_session_runs_on_the_pc(self):
+        self._desktop_wakes()
+        other, started = self._create(task_id="other"), self.root / "started"
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(pool.shutdown)
+        pc = pool.submit(other.execute, f"touch {started}; sleep 3")
+        _until(started.exists, 10, "PC command running")
+        self._desktop_sleeps(other)  # the port closes; the running command carries on
+        res = self._new_pi_env().execute("echo pi > pi.txt")
+        self.assertIn("desktop was in use while this ran", res["output"])
+        self.assertFalse((self.mirror / "pi.txt").exists())
+        self.assertEqual(pc.result(timeout=30)["returncode"], 0)
+
+    def test_pc_command_waits_for_a_pi_commit_in_flight_and_scans_it(self):
+        env, other = self._new_pi_env(), self._create(task_id="other")
+        committing, release = threading.Event(), threading.Event()
+        real_commit = sleepwalk._commit
+
+        def held_commit(*args):  # the real commit, held at its start until released
+            committing.set()
+            release.wait(10)
+            real_commit(*args)
+
+        with unittest.mock.patch.object(sleepwalk, "_commit", held_commit), \
+                concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            pi = pool.submit(env.execute, "echo pi > pi.txt")
+            self.assertTrue(committing.wait(10), "the Pi command never reached its commit")
+            self._desktop_wakes()
+            pc = pool.submit(other.execute, "true")
+            time.sleep(0.5)  # the PC command is now waiting for the commit lock
+            release.set()
+            self.assertNotIn("discarded", pi.result(timeout=30)["output"])
+            self.assertEqual(pc.result(timeout=30)["returncode"], 0)
+        self.assertEqual((self.mirror / "pi.txt").read_text(), "pi\n")
+        reqs = self.syncthing.requests
+        self.assertLess(reqs.index("scan:pi.txt"), reqs.index("completion"), reqs)
+
+    def test_two_sessions_needing_the_pc_at_once_send_one_wol(self):
+        self._set_wol(delay=0.3)
+        envs = [self._new_pi_env(), self._create(task_id="other")]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda e: e.execute("no_such_tool_xyz || echo ran"), envs))
+        for r in results:
+            self.assertIn("ran", r["output"], r)
+        self.assertEqual(self._wol_count(), 1)
+
+    def test_a_wake_by_an_earlier_call_is_announced_as_such(self):
+        env = self._new_pi_env()
+        env.execute("no_such_tool_xyz")  # no bounded_capture: a file tool's call, say
+        res = env.execute("true", bounded_capture=True)
+        self.assertTrue(res["output"].startswith("[PC woken (by an earlier call)]\n"), res)
 
     def test_command_exiting_255_runs_once_without_retry(self):
         self._open_port()
@@ -900,7 +978,7 @@ class TestSleepwalk(_Base):
         self.assertEqual(desk.execute("true")["returncode"], 0)  # barrier passed once
         good_url, ran = desk._cfg["syncthing_url"], self.root / "ran"
         desk._cfg.update(syncthing_url=f"http://127.0.0.1:{_free_port()}", sync_wait_timeout=1)
-        sleepwalk._PROBE = "echo resumed"  # the PC resumed: the barrier is due again
+        sleepwalk._PROBE = "echo boot; echo resumed"  # the PC resumed: the barrier is due again
         for _ in range(2):  # the barrier fails, then the next command must retry it
             with self.assertRaisesRegex(EnvironmentConnectionError, "stale desktop"):
                 desk.execute(f"echo x >> {ran}")
@@ -935,15 +1013,6 @@ class TestSleepwalk(_Base):
         env.execute("true; echo nohup hermes_bg_x")
         self.assertEqual(self._wol_count(), 2)
         self.assertIsNotNone(env._desktop)
-
-    def test_unreachable_syncthing_wakes_instead_of_falling_back(self):
-        env = self._new_pi_env()
-        env.execute("no_such_tool_xyz")
-        self._desktop_sleeps(env)
-        env._cfg["syncthing_url"] = f"http://127.0.0.1:{_free_port()}"  # nothing listening
-        with self.assertRaisesRegex(EnvironmentConnectionError, "stale desktop"):
-            env.execute("echo x > never-ran.txt")
-        self.assertFalse((self.mirror / "never-ran.txt").exists())  # it did not silently run on the Pi
 
     def test_a_slow_pi_command_does_not_commit_after_another_session_used_the_pc(self):
         # The ABA case: by commit time the PC is asleep again, so only the process-wide PC run

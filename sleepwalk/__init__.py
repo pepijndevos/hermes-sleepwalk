@@ -32,6 +32,10 @@ from tools.environments.ssh import SSHEnvironment
 logger = logging.getLogger(__name__)
 
 _BG_RE = re.compile(r"\bnohup\b.*hermes_bg_")
+# The process registry's polls (they read /tmp/hermes_bg_* files) and kills (`kill -- -<pid>`) of a
+# background job: the job lives on the PC, so they never run on the Pi and never wake the PC.
+_BG_POKE_RE = re.compile(r"hermes_bg_|^kill -- -\d")
+_NOT_RUN = "[sleepwalk: not run, the desktop is asleep]"
 _NAME_RE = re.compile(r"[A-Za-z0-9._+\[-]+")
 try:  # Hermes ships PyYAML in some installs and only ruamel.yaml in others
     from yaml import safe_load as _yaml_load
@@ -89,7 +93,8 @@ _NS_SCRIPT = (
 
 
 class _NeedsDesktop(Exception):
-    """A Pi command missed a tool: its changes are discarded and it runs on the desktop instead."""
+    """A Pi command missed a tool: its changes are discarded and it runs on the desktop instead.
+    The message says which signal tripped (logged with the wake)."""
 
 
 # One Hermes process on the Pi is the only writer of Pi commits, so this state is shared by every
@@ -99,6 +104,7 @@ _lock = threading.Lock()
 _wake_lock = threading.Lock()
 _pi_commits = 0  # Pi commands that changed the mirror
 _pc_runs = 0  # PC commands started; a Pi command spawned before a bump is not committed
+_pc_active = 0  # PC commands running now; no Pi commit while any is
 _confirmed: tuple[str, int] | None = None  # (PC token, _pi_commits) the last barrier saw
 _unscanned: set[str] = set()  # committed mirror paths not yet announced to Syncthing
 # Changes on every PC reboot and every resume: a PC that slept may have missed what the Pi wrote.
@@ -344,8 +350,10 @@ class DesktopEnvironment(SSHEnvironment):
         sockets are removed then, so the next ssh connects afresh."""
         with contextlib.suppress(subprocess.TimeoutExpired):
             res = self._run_ssh(_PROBE, timeout=15)
-            if res.returncode != 255:
+            if res.returncode == 0 and len(lines := res.stdout.splitlines()) == 2 and all(lines):
                 return res.stdout
+            if res.returncode != 255:  # alive, but no usable token: one that never matches runs the barrier
+                return uuid.uuid4().hex
         for sock in self._control_sockets():
             with contextlib.suppress(OSError):
                 sock.unlink()
@@ -507,18 +515,21 @@ class SleepwalkEnvironment(BaseEnvironment):
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
             rc = res["returncode"]
-            if (oom := self._oom_kills(proc._sw_cg) if proc._sw_cg else 0):
-                raise _NeedsDesktop  # an OOM kill wakes the desktop, even when the command exits 0
+            if proc._sw_cg and self._oom_kills(proc._sw_cg):  # wakes even when the command exits 0
+                raise _NeedsDesktop(f"OOM kill at memory_max {self._memory_max}")
             if res.get("hermes_interrupted") or res.get("hermes_timed_out") or rc < 0:  # rc < 0: killed
                 res["output"] += "\n[sleepwalk: command did not finish; its file changes were discarded]"
                 return res
+            if (proc._sw_dir / "cnf").is_file():
+                raise _NeedsDesktop("command not found")
             # 126 broadly: not executable, wrong architecture, the wrapper's own failed `cd`.
-            if (proc._sw_dir / "cnf").is_file() or rc in (126, 127):
-                raise _NeedsDesktop
+            if rc in (126, 127):
+                raise _NeedsDesktop(f"exit {rc}")
             changed: list[str] = []
             with _lock:
-                # The PC ran a command meanwhile, or is up now: what it writes may be under our overlay.
-                if _pc_runs != proc._sw_runs or _ssh_up(self._cfg):
+                # The PC ran a command meanwhile, runs one now, or is up: what it writes may be under
+                # our overlay.
+                if _pc_runs != proc._sw_runs or _pc_active or _ssh_up(self._cfg):
                     res["output"] += ("\n[sleepwalk: the desktop was in use while this ran; "
                                       "its file changes were discarded — rerun it]")
                     return res
@@ -572,53 +583,73 @@ class SleepwalkEnvironment(BaseEnvironment):
             time.sleep(0.1)
         logger.warning("sleepwalk: memory cgroup %s outlived its command; left behind", cg)
 
-    def _why_not_pi(self) -> str:
+    def _mirror_stale(self) -> str:
+        """Why the mirror is behind the PC, '' when fresh. Syncthing failing is no reason to wake
+        the PC: it raises instead (a failed scan is retried before the next command)."""
         if scan_error := _scan(self._cfg):
-            return scan_error
+            raise EnvironmentConnectionError(f"{scan_error}; not running on the Pi")
         try:
             need = _syncthing(self._cfg, "/rest/db/status")["needTotalItems"]
         except (OSError, KeyError) as e:
-            return f"Syncthing API unusable: {e}"
+            raise EnvironmentConnectionError(f"Syncthing API unusable ({e}); not running on the Pi") from e
         return f"mirror still needs {need} items" if need else ""
 
     def execute(self, command: str, cwd: str = "", **kwargs: Any) -> dict:
         res = self._run_pc(command, cwd, kwargs) if _ssh_up(self._cfg) else None
         woke = False
         if res is None:
-            why = "background command" if _BG_RE.search(command) else self._why_not_pi()
+            if _BG_RE.search(command):
+                why = "background command"
+            elif _BG_POKE_RE.search(command):
+                return {"output": _NOT_RUN, "returncode": 126}
+            else:
+                why = self._mirror_stale()
             if not why:
                 try:
                     # A command handed to the background mid-run could not be committed: keep it foreground.
                     res = super().execute(command, cwd=cwd, **{**kwargs, "yield_handler": None})
                     return self._with_note(res, "pi", kwargs)
-                except _NeedsDesktop:
-                    why = "command needs the desktop"
+                except _NeedsDesktop as e:
+                    why = f"command needs the desktop: {e}"
             woke = _ensure_awake(self._cfg, self._task_id, why)
             res = self._run_pc(command, cwd, kwargs)
             if res is None:
                 raise EnvironmentConnectionError("the desktop went back to sleep right after waking; rerun the command")
         return self._with_note(res, "pc", kwargs, woke)
 
+    @staticmethod
+    def not_run(result: dict) -> bool:
+        """Hermes' hook for background polls: True when the poll never reached the job (PC asleep)."""
+        return result.get("returncode") == 126 and result.get("output") == _NOT_RUN
+
     def _run_pc(self, command: str, cwd: str, kwargs: dict[str, Any]) -> dict | None:
         """Run on the PC after the barrier when one is due; None when the PC turned out asleep."""
-        global _pc_runs, _confirmed
+        global _pc_runs, _pc_active, _confirmed
         token = self._probe()
         if token is None:
             return None
         with _lock:  # waits for a commit in flight, so the scan below includes its paths
             _pc_runs += 1
+            _pc_active += 1
             seen = (token, _pi_commits)
-        if seen != _confirmed:
-            if scan_error := _scan(self._cfg):
-                raise EnvironmentConnectionError(f"{scan_error}; not running on a stale desktop")
-            _wait_desktop_synced(self._cfg)
-            _confirmed = seen
-        # One session cwd: the PC side starts where the last command (on either machine) left it.
-        desktop = self._desktop
-        desktop.cwd = self.cwd
-        res = desktop.execute(command, cwd=cwd, **kwargs)
-        self.cwd = desktop.cwd
-        return res
+        try:
+            if seen != _confirmed:
+                if scan_error := _scan(self._cfg):
+                    raise EnvironmentConnectionError(f"{scan_error}; not running on a stale desktop")
+                _wait_desktop_synced(self._cfg)
+                _confirmed = seen
+            desktop = self._desktop
+            # Same rule as the base execute(): only a command in the session cwd may move it; a
+            # one-off cwd (a background poll's "/") runs there and leaves both cwds alone.
+            if not (kwargs.get("allow_cwd_fallback") or not cwd or cwd == self.cwd):
+                return desktop.execute(command, cwd=cwd, **kwargs)
+            desktop.cwd = self.cwd  # where the last command, on either machine, left the session
+            res = desktop.execute(command, cwd=cwd, **kwargs)
+            self.cwd = desktop.cwd
+            return res
+        finally:
+            with _lock:
+                _pc_active -= 1
 
     def _probe(self) -> str | None:
         """The PC's token; None when its SSH port closed since _ssh_up (it fell asleep)."""
@@ -643,7 +674,9 @@ class SleepwalkEnvironment(BaseEnvironment):
         with self._lock:
             if machine != self._ran_on or woke:
                 self._ran_on = machine
-                self._note = ("[PC woken for this command]" if woke
+                # A call without bounded_capture never shows its note; a later command does.
+                self._note = (("[PC woken for this command]" if kwargs.get("bounded_capture")
+                               else "[PC woken (by an earlier call)]") if woke
                               else "[PC awake: running on the PC]" if machine == "pc"
                               else "[PC asleep: running on the Pi; exit 126/127/137 wakes it]" if self._memory_max
                               else "[PC asleep: running on the Pi; exit 126/127 wakes it]")
