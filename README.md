@@ -190,7 +190,7 @@ go through `execute()` too. At start the plugin checks `desktop_path` is a real 
 leftover symlink from the old `/mnt` layout is refused — and mounts the per-command overlay
 directly onto it. The design rationale is in [docs/stateless-routing.md](docs/stateless-routing.md).
 
-1. **Routing, per command:** a quick TCP connect to the desktop's SSH port. If it answers, the
+1. **Routing, per command:** a quick connect to the desktop's SSH port that waits for sshd's greeting (a hung desktop accepts TCP but never greets, so it counts as asleep). If it answers, the
    command runs on the desktop (4.), so the Pi never edits the mirror under a live desktop.
    Otherwise it runs on the Pi (2.), and moves to the desktop only when the Pi cannot take it.
 2. **On the Pi:** the mirror is trusted to be fresh — no Syncthing call before the command (why:

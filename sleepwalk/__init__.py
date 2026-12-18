@@ -142,9 +142,12 @@ def _load_cfg(ctx: Any = None) -> dict[str, Any]:
 
 
 def _ssh_up(cfg: dict[str, Any], timeout: float = 0.5) -> bool:
+    """Whether sshd answers: connect and wait for its greeting. A hung desktop (a suspend that
+    never finished) still completes the TCP handshake in the kernel, so a bare connect would
+    call a machine that cannot run anything up."""
     try:
-        with socket.create_connection((cfg["ssh_host"], cfg["ssh_port"]), timeout=timeout):
-            return True
+        with socket.create_connection((cfg["ssh_host"], cfg["ssh_port"]), timeout=timeout) as s:
+            return s.recv(4) == b"SSH-"
     except OSError:
         return False
 

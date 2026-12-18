@@ -28,6 +28,7 @@ from pathlib import Path
 import psutil
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+BANNER_SERVER = REPO_ROOT / "tests" / "banner_server.py"
 HERMES_ROOT = Path.home() / ".hermes" / "hermes-agent"
 SCRATCH_BASE = Path.home() / ".hermes" / "cache" / "scratch"
 
@@ -261,7 +262,7 @@ class _Base(unittest.TestCase):
     def _set_wol(self, port: int | None = None, *, delay: float = 0, cmd: list[str] | None = None) -> None:
         """WoL = log the call, then after *delay* start *cmd* (default: anything listening on the SSH port)."""
         port = port or self.port
-        target = shlex.join(cmd or [sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(port)])
+        target = shlex.join(cmd or [sys.executable, str(BANNER_SERVER), str(port)])
         os.environ["SLEEPWALK_SSH_PORT"] = str(port)
         os.environ["SLEEPWALK_WOL_COMMAND"] = (
             f"echo wol >> {self.wol_log}; sleep {delay}; "
@@ -291,7 +292,19 @@ class _Base(unittest.TestCase):
         """The desktop is awake: its SSH port answers."""
         srv = socket.create_server(("127.0.0.1", self.port), backlog=8)
         self.addCleanup(srv.close)
+        self._greet(srv)
         return srv
+
+    @staticmethod
+    def _greet(srv: socket.socket) -> None:
+        """Greet connections like sshd does; stops when *srv* is closed."""
+        def loop():
+            with contextlib.suppress(OSError):
+                while True:
+                    conn, _ = srv.accept()
+                    conn.sendall(b"SSH-2.0-fake\r\n")
+                    conn.close()
+        threading.Thread(target=loop, daemon=True).start()
 
     def _assert_stayed_on_pi(self, env: SleepwalkEnvironment) -> None:
         self.assertEqual(self._wol_count(), 0)
@@ -299,7 +312,7 @@ class _Base(unittest.TestCase):
 
     def _desktop_wakes(self) -> None:
         """The desktop wakes by itself (no WoL from us): something listens on the SSH port."""
-        srv = subprocess.Popen([sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(self.port)],
+        srv = subprocess.Popen([sys.executable, str(BANNER_SERVER), str(self.port)],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         self.addCleanup(srv.wait)  # runs after tearDown killed it
         with self.pid_file.open("a") as f:
@@ -536,6 +549,18 @@ class TestSleepwalk(_Base):
         self.assertTrue(res["output"].startswith("[PC asleep: running on the Pi; exit 126/127 wakes it]\n"), res)
         self.assertIn("from-mirror", res["output"])
         self.assertTrue((self.mirror / "pi.txt").is_file())
+        self.assertEqual(self._wol_count(), 0)
+
+    def test_hung_desktop_counts_as_asleep(self):
+        # A suspend that never finished: the kernel completes TCP handshakes, but sshd is frozen
+        # and never greets. A bare connect would route the command to the PC and hang it.
+        srv = socket.create_server(("127.0.0.1", self.port), backlog=8)
+        self.addCleanup(srv.close)
+        env = self._create()
+        self.assertFalse(_ssh_up(env._cfg))
+        res = env.execute("cat sub/note.txt", bounded_capture=True)
+        self.assertTrue(res["output"].startswith("[PC asleep: running on the Pi"), res)
+        self.assertIn("from-mirror", res["output"])
         self.assertEqual(self._wol_count(), 0)
 
     def test_notes_appear_exactly_on_machine_changes(self):
@@ -813,7 +838,7 @@ class TestSleepwalk(_Base):
         srv = socket.socket()
         self.addCleanup(srv.close)
         srv.bind(("127.0.0.1", env._cfg["ssh_port"]))
-        threading.Timer(0.5, srv.listen).start()
+        threading.Timer(0.5, lambda: (srv.listen(8), self._greet(srv))).start()
         res = env.execute("echo x > x.txt && sleep 1")
         self.assertIn("desktop was in use while this ran", res["output"])
         self.assertFalse((self.mirror / "x.txt").exists())
